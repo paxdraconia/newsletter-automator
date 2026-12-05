@@ -99,8 +99,7 @@ def _get_secret(name):
     """
     Generic secret getter: tries Streamlit Cloud secrets, then local .env.
 
-    Returns None if the secret isn't set in either place. Used for the
-    cross-poster credentials so each one doesn't need its own helper.
+    Returns None if the secret isn't set in either place.
     """
     try:
         return st.secrets[name]
@@ -133,8 +132,6 @@ def get_sheet_id(publication_name):
 # Used only by the Settings > Credentials status diagnostic.
 EXPECTED_SECRETS = {
     "Gemini AI": ["GEMINI_API_KEY"],
-    "Cross-Poster: LinkedIn": ["LINKEDIN_ACCESS_TOKEN", "LINKEDIN_PERSON_URN"],
-    "Cross-Poster: Threads": ["META_LONG_LIVED_TOKEN", "THREADS_USER_ID"],
     "Corpus write": ["CORPUS_GITHUB_TOKEN"],
 }
 
@@ -198,58 +195,4 @@ def get_corpus_github_config():
         "token": _get_secret("CORPUS_GITHUB_TOKEN"),
         "repo": _get_secret("CORPUS_GITHUB_REPO") or "paxdraconia/nerdout-corpus",
         "branch": _get_secret("CORPUS_GITHUB_BRANCH") or "master",
-    }
-
-
-def _normalize_person_urn(value):
-    """
-    Returns the full `urn:li:person:<id>` form LinkedIn's UGC /author field
-    requires, accepting either that or a bare member id.
-
-    The setup flow reads the member id out of /v2/userinfo's `sub` field, so
-    pasting the bare id is an easy mistake — and LinkedIn rejects it with an
-    opaque 403 ("Data Processing Exception while processing fields [/author]")
-    rather than anything that points at the real problem.
-    """
-    if not value:
-        return value
-    value = value.strip()
-    if value.startswith("urn:li:"):
-        return value
-    return f"urn:li:person:{value}"
-
-
-def get_linkedin_credentials():
-    """
-    Returns a dict of LinkedIn credentials for the cross-poster.
-
-    Keys:
-        access_token: OAuth bearer token (refreshed every ~60 days)
-        person_urn:   The user's URN, e.g., "urn:li:person:XXXX"
-                      (captured once during the OAuth setup flow)
-
-    Any missing value comes back as None — caller should treat that as
-    "not configured" and either skip posting or surface a setup hint.
-    """
-    return {
-        "access_token": _get_secret("LINKEDIN_ACCESS_TOKEN"),
-        "person_urn": _normalize_person_urn(_get_secret("LINKEDIN_PERSON_URN")),
-    }
-
-
-def get_threads_credentials():
-    """
-    Returns a dict of Threads (Meta) credentials for the cross-poster.
-
-    Keys:
-        long_lived_token: Long-lived access token (60 days, auto-refreshable)
-        user_id:          The Threads user ID (numeric string)
-        app_id:           Meta app ID (used for token refresh in Phase 2)
-        app_secret:       Meta app secret (used for token refresh in Phase 2)
-    """
-    return {
-        "long_lived_token": _get_secret("META_LONG_LIVED_TOKEN"),
-        "user_id": _get_secret("THREADS_USER_ID"),
-        "app_id": _get_secret("META_APP_ID"),
-        "app_secret": _get_secret("META_APP_SECRET"),
     }

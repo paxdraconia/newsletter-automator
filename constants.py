@@ -37,6 +37,8 @@ SK_AFFILIATE_SUGGESTIONS = "affiliate_suggestions"
 SK_AFFILIATE_BOOK_TITLES = "affiliate_book_titles"
 SK_DRAFT_CLUSTERS = "draft_clusters"     # Clusters the current draft was built from
 SK_CLUSTER_MISSING = "cluster_missing"   # Entry IDs Gemini left out of every cluster
+SK_DRAFT_REMINDERS = "draft_reminders"   # {str(entry_id): {"summary", "key_points", "read_page"}}
+SK_DRAFT_TITLES = "draft_titles"         # {url: page title} for the reminder panel
 
 # Counters that are bumped (never reset) so widgets get fresh keys when their
 # content is replaced. A keyed Streamlit widget ignores a new value= once its
@@ -46,41 +48,9 @@ SK_DRAFT_VERSION = "_draft_version"
 SK_CLUSTER_RUN = "_cluster_run"
 SK_AFFILIATE_RUN = "_affiliate_run"
 
-# Cross-poster session keys
-SK_XP_SOURCE = "xp_source_content"
-SK_XP_SUBSTACK_URL = "xp_substack_url"
-SK_XP_LINKEDIN_DRAFT = "xp_linkedin_draft"
-SK_XP_THREADS_DRAFT = "xp_threads_draft"
-SK_XP_FROM_EPISODE = "xp_from_episode"   # True when arrived via post-publish button
-SK_XP_EPISODE_ID = "xp_episode_id"       # Episode_ID of the source episode
-SK_XP_DRY_RUN = "xp_dry_run"
-SK_XP_LAST_RESULT = "xp_last_result"     # Last post_now result for inline feedback
-SK_XP_WRITE_MODE = "xp_write_mode"       # XP_MODE_AI or XP_MODE_FREEHAND
-SK_XP_POST_LINKEDIN = "xp_post_linkedin"  # Channel opt-in checkbox
-SK_XP_POST_THREADS = "xp_post_threads"    # Channel opt-in checkbox
-SK_XP_POSTED_FINGERPRINT = "xp_posted_fingerprint"  # What was last really posted
-
-# Cross-post widget keys whose text should survive switching pages. Streamlit
-# deletes a widget's state when the page that draws it isn't shown, which is
-# how drafted posts vanished after a trip to another page.
-XP_PERSISTED_WIDGET_KEYS = [
-    SK_XP_SOURCE,
-    SK_XP_SUBSTACK_URL,
-    SK_XP_LINKEDIN_DRAFT,
-    SK_XP_THREADS_DRAFT,
-    SK_XP_WRITE_MODE,
-    SK_XP_POST_LINKEDIN,
-    SK_XP_POST_THREADS,
-]
-
-# Cross-post content authoring modes. Freehand skips Gemini entirely so
-# writing your own post doesn't burn tokens.
-XP_MODE_AI = "Generate with AI"
-XP_MODE_FREEHAND = "Write my own"
-
 # Flash state set by publish, read by the next Cluster & Draft render.
-# Holds {"episode_id": int, "source_content": str} so we can offer a
-# "Cross-Post This Episode" handoff once on the success screen.
+# Holds {"episode_id": int, "warnings": [str]} for the success screen, where
+# the Substack link for the new episode can be added.
 SK_JUST_PUBLISHED = "just_published"
 
 # Keys to clear when resetting a draft (Clear Draft + after Publish)
@@ -98,19 +68,8 @@ DRAFT_SESSION_KEYS = [
     SK_AFFILIATE_BOOK_TITLES,
     SK_DRAFT_CLUSTERS,
     SK_CLUSTER_MISSING,
-]
-
-# Keys to clear when resetting a cross-post draft
-XP_SESSION_KEYS = [
-    SK_XP_SOURCE,
-    SK_XP_SUBSTACK_URL,
-    SK_XP_LINKEDIN_DRAFT,
-    SK_XP_THREADS_DRAFT,
-    SK_XP_FROM_EPISODE,
-    SK_XP_EPISODE_ID,
-    SK_XP_LAST_RESULT,
-    SK_XP_WRITE_MODE,
-    SK_XP_POSTED_FINGERPRINT,
+    SK_DRAFT_REMINDERS,
+    SK_DRAFT_TITLES,
 ]
 
 # --- Content categories ---
@@ -126,32 +85,10 @@ VALID_STATUSES = ["New", "Reviewed", "Queued", "Used", "Archived"]
 PAGE_DASHBOARD = "Dashboard"
 PAGE_ADD_CONTENT = "Add Content"
 PAGE_CLUSTER_DRAFT = "Cluster & Draft"
-PAGE_CROSS_POST = "Cross-Post"
 PAGE_SETTINGS = "Settings"
 ALL_PAGES = [
     PAGE_DASHBOARD,
     PAGE_ADD_CONTENT,
     PAGE_CLUSTER_DRAFT,
-    PAGE_CROSS_POST,
     PAGE_SETTINGS,
 ]
-
-# --- Cross-poster ---
-CHANNEL_LINKEDIN = "linkedin"
-CHANNEL_THREADS = "threads"
-CROSS_POST_CHANNELS = [CHANNEL_LINKEDIN, CHANNEL_THREADS]
-
-# Status enum for Pending_CrossPosts rows (per channel)
-XP_STATUS_PENDING = "pending"
-XP_STATUS_PROCESSING = "processing"
-XP_STATUS_POSTED = "posted"
-XP_STATUS_FAILED = "failed"
-XP_STATUS_CANCELLED = "cancelled"
-
-# Hard cap on a single Threads segment (per Threads docs)
-THREADS_CHAR_LIMIT = 500
-THREADS_SEGMENT_DELIMITER = "---THREAD---"
-
-# LinkedIn target word band (soft, enforced via prompt + UI hint, not API)
-LINKEDIN_TARGET_MIN_WORDS = 150
-LINKEDIN_TARGET_MAX_WORDS = 250

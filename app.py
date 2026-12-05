@@ -31,9 +31,8 @@ from constants import (
     PAGE_DASHBOARD,
     PAGE_ADD_CONTENT,
     PAGE_CLUSTER_DRAFT,
-    PAGE_CROSS_POST,
     PAGE_SETTINGS,
-    SECTION_INTRO,
+    SECTION_CLOSING,
     SECTION_FOOTER,
     SECTION_AFFILIATE,
     SK_CLUSTERS,
@@ -47,36 +46,35 @@ from constants import (
     SK_CONFIRM_PUBLISH,
     SK_AFFILIATE_SUGGESTIONS,
     SK_AFFILIATE_BOOK_TITLES,
-    SK_XP_SOURCE,
-    SK_XP_SUBSTACK_URL,
-    SK_XP_LINKEDIN_DRAFT,
-    SK_XP_THREADS_DRAFT,
-    SK_XP_FROM_EPISODE,
-    SK_XP_EPISODE_ID,
-    SK_XP_DRY_RUN,
-    SK_XP_LAST_RESULT,
-    SK_XP_WRITE_MODE,
-    SK_XP_POST_LINKEDIN,
-    SK_XP_POST_THREADS,
-    SK_XP_POSTED_FINGERPRINT,
-    XP_PERSISTED_WIDGET_KEYS,
-    XP_MODE_AI,
-    XP_MODE_FREEHAND,
     SK_JUST_PUBLISHED,
     SK_DRAFT_CLUSTERS,
     SK_CLUSTER_MISSING,
     SK_DRAFT_VERSION,
     SK_CLUSTER_RUN,
     SK_AFFILIATE_RUN,
+    SK_DRAFT_REMINDERS,
+    SK_DRAFT_TITLES,
     DRAFT_SESSION_KEYS,
-    XP_SESSION_KEYS,
-    THREADS_CHAR_LIMIT,
-    CHANNEL_LINKEDIN,
-    CHANNEL_THREADS,
+)
+from draft_format import (
+    build_draft, fallback_title, format_affiliate, join_sections,
 )
 
 # Navigation intent key — set by buttons to navigate on the next render
 _SK_NAVIGATE_TO = "_navigate_to"
+
+# Add Content boxes. Streamlit drops a widget's value when you switch pages,
+# so these are copied back into session state on every run (see below) and a
+# half-written reflection survives a trip to another page.
+_SK_INGEST_URL = "ingest_url"
+_SK_INGEST_REFLECTION = "ingest_reflection"
+_SK_INGEST_CATEGORY = "ingest_category"
+_SK_INGEST_RESEARCH = "ingest_needs_research"
+_SK_INGEST_MIC_RUN = "ingest_mic_run"
+_SK_INGEST_FLASH = "ingest_flash"
+_INGEST_PERSISTED_KEYS = (
+    _SK_INGEST_URL, _SK_INGEST_REFLECTION, _SK_INGEST_CATEGORY, _SK_INGEST_RESEARCH,
+)
 
 # Starter books loaded from an optional JSON file (gitignored — personal data).
 # See starter_books.json.template for the expected format.
@@ -168,19 +166,15 @@ def ensure_tabs_cached(_spreadsheet, spreadsheet_id):
     return True  # cache_resource needs a return value
 
 
-# --- Keep cross-post text across page switches ---
-# Re-assigning a widget's state each run marks it as set by the app, and
-# Streamlit then keeps it even while the Cross-Post page isn't shown.
-for _key in XP_PERSISTED_WIDGET_KEYS:
-    if _key in st.session_state:
-        st.session_state[_key] = st.session_state[_key]
-
-
 # --- Authentication ---
 # This runs once and is cached. If it fails, config.py shows an error and stops.
 client = get_gspread_client()
 
 # --- Navigation Intent ---
+for _k in _INGEST_PERSISTED_KEYS:
+    if _k in st.session_state:
+        st.session_state[_k] = st.session_state[_k]
+
 # Buttons can't directly modify page_nav (the widget key), but they can set
 # _navigate_to. We check it here and apply it to page_nav before rendering the sidebar.
 if _SK_NAVIGATE_TO in st.session_state:
@@ -205,8 +199,7 @@ selected_pub = st.sidebar.selectbox(
 )
 
 # Page navigation. Bound via key="page_nav" so other flows can navigate
-# programmatically (e.g., the post-publish "Cross-Post This Episode" button
-# writes PAGE_CROSS_POST into st.session_state["page_nav"] and reruns).
+# programmatically: a button sets _navigate_to and reruns.
 if "page_nav" not in st.session_state:
     st.session_state["page_nav"] = ALL_PAGES[0]
 
@@ -291,61 +284,111 @@ def render_ingest_form():
     cat_json = config.get("categories", "")
     categories = json.loads(cat_json) if cat_json else DEFAULT_CATEGORIES
 
-    # st.form() batches all the inputs together. Nothing happens until you
-    # click "Add to Backlog". Without a form, every keystroke would trigger
-    # a full page rerun (annoying and slow).
-    with st.form(key="ingest_form", clear_on_submit=True):
-        url_input = st.text_input(
-            "URL",
-            placeholder="https://example.com/interesting-article",
-            help="Optional — leave blank for reflection-only entries.",
+    # No st.form here: a form holds every input until it's submitted, so a
+    # recording couldn't land in the Reflection box for editing first. A
+    # text box only reruns the page when you click out of it, not per key.
+    flash = st.session_state.pop(_SK_INGEST_FLASH, None)
+    if flash:
+        getattr(st, flash[0])(flash[1])
+
+    st.text_input(
+        "URL",
+        key=_SK_INGEST_URL,
+        placeholder="https://example.com/interesting-article",
+        help="Optional. Leave blank for reflection-only entries.",
+    )
+    st.text_area(
+        "Reflection",
+        key=_SK_INGEST_REFLECTION,
+        placeholder="Why is this interesting? Key takeaways, your thoughts...",
+        height=150,
+    )
+    # The mic sits right under the box. Each recording is typed out and
+    # added to the end of what's already in the box, then the recorder
+    # resets for the next one.
+    st.audio_input(
+        "Or say it: record, and the words are added to the box above",
+        key=f"ingest_mic_{st.session_state.get(_SK_INGEST_MIC_RUN, 0)}",
+        on_change=_transcribe_into_reflection,
+    )
+    if st.session_state.get(_SK_INGEST_CATEGORY) not in categories:
+        st.session_state.pop(_SK_INGEST_CATEGORY, None)
+    st.selectbox("Category", options=categories, key=_SK_INGEST_CATEGORY)
+    st.checkbox(
+        "I need to research this",
+        key=_SK_INGEST_RESEARCH,
+        help="Flags this entry for the research agent. Independent of "
+        "whether a URL is present.",
+    )
+    st.button("Add to Backlog", type="primary", on_click=_submit_ingest)
+
+
+def _transcribe_into_reflection():
+    """on_change for the mic: transcribe, append to the Reflection box."""
+    run = st.session_state.get(_SK_INGEST_MIC_RUN, 0)
+    audio = st.session_state.get(f"ingest_mic_{run}")
+    if audio is None:
+        return  # recording cleared
+    from gemini import transcribe_audio
+    text, error = transcribe_audio(audio.getvalue(), audio.type or "audio/wav")
+    if text:
+        current = (st.session_state.get(_SK_INGEST_REFLECTION) or "").rstrip()
+        st.session_state[_SK_INGEST_REFLECTION] = (
+            f"{current}\n\n{text}" if current else text
+        )
+        # A fresh recorder for the next clip.
+        st.session_state[_SK_INGEST_MIC_RUN] = run + 1
+    elif error:
+        st.session_state[_SK_INGEST_FLASH] = (
+            "error", f"Couldn't type out the recording: {error}"
+        )
+    elif text is None:
+        st.session_state[_SK_INGEST_FLASH] = (
+            "error", "Gemini isn't set up (no API key), so recordings can't be typed out."
+        )
+    else:
+        st.session_state[_SK_INGEST_FLASH] = (
+            "warning", "Gemini didn't hear any words in that recording."
         )
 
-        reflection_input = st.text_area(
-            "Reflection",
-            placeholder="Why is this interesting? Key takeaways, your thoughts...",
-            height=150,
+
+def _submit_ingest():
+    """on_click for Add to Backlog. Runs before the page redraws, so it can
+    clear the boxes after a successful save."""
+    url_clean = (st.session_state.get(_SK_INGEST_URL) or "").strip()
+    reflection_clean = (st.session_state.get(_SK_INGEST_REFLECTION) or "").strip()
+
+    # Must provide at least a URL or a reflection
+    if not url_clean and not reflection_clean:
+        st.session_state[_SK_INGEST_FLASH] = (
+            "error", "Please enter a URL, a reflection, or both."
         )
-
-        category_input = st.selectbox("Category", options=categories)
-
-        needs_research_input = st.checkbox(
-            "I need to research this",
-            help="Flags this entry for the research agent. Independent of "
-            "whether a URL is present.",
+        return
+    if url_clean and not url_clean.startswith(("http://", "https://")):
+        st.session_state[_SK_INGEST_FLASH] = (
+            "error", "URL must start with http:// or https://"
         )
+        return
 
-        submitted = st.form_submit_button("Add to Backlog", type="primary")
-
-    if submitted:
-        url_clean = url_input.strip() if url_input else ""
-        reflection_clean = reflection_input.strip() if reflection_input else ""
-
-        # Must provide at least a URL or a reflection
-        if not url_clean and not reflection_clean:
-            st.error("Please enter a URL, a reflection, or both.")
-            return
-
-        # If a URL is provided, validate it starts with http/https
-        if url_clean and not url_clean.startswith(("http://", "https://")):
-            st.error("URL must start with http:// or https://")
-            return
-
+    success, message = add_to_backlog(
+        spreadsheet, url_clean, reflection_clean,
+        st.session_state.get(_SK_INGEST_CATEGORY),
+        needs_research=bool(st.session_state.get(_SK_INGEST_RESEARCH)),
+    )
+    if success:
         if url_clean and not reflection_clean:
-            st.info("Tip: Adding a reflection helps you remember why you saved this!")
-
-        # Save to Google Sheets
-        success, message = add_to_backlog(
-            spreadsheet, url_clean, reflection_clean, category_input,
-            needs_research=needs_research_input,
+            message += " Tip: adding a reflection helps you remember why you saved this!"
+        st.session_state[_SK_INGEST_FLASH] = ("success", message)
+        st.session_state[_SK_INGEST_URL] = ""
+        st.session_state[_SK_INGEST_REFLECTION] = ""
+        st.session_state[_SK_INGEST_RESEARCH] = False
+        st.session_state[_SK_INGEST_MIC_RUN] = (
+            st.session_state.get(_SK_INGEST_MIC_RUN, 0) + 1
         )
-
-        if success:
-            st.success(message)
-            # Clear the cache so the dashboard shows the new entry immediately
-            st.cache_data.clear()
-        else:
-            st.warning(message)
+        # Clear the cache so the dashboard shows the new entry immediately
+        st.cache_data.clear()
+    else:
+        st.session_state[_SK_INGEST_FLASH] = ("warning", message)
 
 
 # --- Page: Dashboard ---
@@ -537,6 +580,8 @@ def _draft_meta_from_session():
         "section_entry_map": dict(st.session_state.get(SK_SECTION_ENTRY_MAP) or {}),
         "affiliate_titles": list(st.session_state.get(SK_AFFILIATE_BOOK_TITLES) or []),
         "clusters": list(st.session_state.get(SK_DRAFT_CLUSTERS) or []),
+        "reminders": dict(st.session_state.get(SK_DRAFT_REMINDERS) or {}),
+        "titles": dict(st.session_state.get(SK_DRAFT_TITLES) or {}),
     }
 
 
@@ -567,6 +612,8 @@ def _restore_draft_from_sheet(backlog_data):
     st.session_state[SK_SECTION_ENTRY_MAP] = dict(meta.get("section_entry_map") or {})
     st.session_state[SK_AFFILIATE_BOOK_TITLES] = list(meta.get("affiliate_titles") or [])
     st.session_state[SK_DRAFT_CLUSTERS] = list(meta.get("clusters") or [])
+    st.session_state[SK_DRAFT_REMINDERS] = dict(meta.get("reminders") or {})
+    st.session_state[SK_DRAFT_TITLES] = dict(meta.get("titles") or {})
     wanted = {str(i) for i in entry_ids}
     st.session_state[SK_DRAFT_ENTRIES_LOOKUP] = {
         e["ID"]: e for e in backlog_data if str(e.get("ID")) in wanted
@@ -708,87 +755,91 @@ def _render_draft_generation_step(entries_lookup):
     )
 
     if st.button("Generate Draft", type="primary"):
-        with st.spinner("Fetching article titles..."):
-            from gemini import fetch_all_titles
-            url_titles = fetch_all_titles(entries_lookup)
+        # The draft is built from your own reflections, in your issue format.
+        # Gemini doesn't write any of it; it only writes the reminders shown
+        # under each box (what each source was about, and its key points).
+        draft_entries = {}
+        for cluster in selected_clusters:
+            for eid in cluster["entry_ids"]:
+                if eid in entries_lookup:
+                    draft_entries[eid] = entries_lookup[eid]
 
-        with st.spinner("Gemini is writing your newsletter draft..."):
-            from gemini import generate_draft
+        with st.spinner("Fetching the linked pages..."):
+            from gemini import fetch_all_pages
+            pages = fetch_all_pages(draft_entries)
+        url_titles = {url: page.get("title") for url, page in pages.items()}
 
-            draft_sections, error = generate_draft(
-                selected_clusters, entries_lookup, url_titles
-            )
+        config = load_config(spreadsheet, spreadsheet.id)
+        draft_sections = build_draft(
+            selected_clusters, entries_lookup, url_titles,
+            intro=config.get("default_intro", ""),
+            footer=config.get("default_footer", ""),
+        )
 
-            if draft_sections is None:
-                msg = "Draft generation failed."
-                if error:
-                    msg += f"\n\n**Error:** `{error}`"
-                else:
-                    msg += " Check your Gemini API key."
-                st.error(msg)
-            else:
-                # Auto-assemble: prepend intro, append footer from Settings
-                config = load_config(spreadsheet, spreadsheet.id)
-                default_intro = config.get("default_intro", "")
-                default_footer = config.get("default_footer", "")
-
-                if default_intro:
-                    for section in draft_sections:
-                        if section["section"] == SECTION_INTRO:
-                            section["content"] = (
-                                default_intro
-                                + "\n\n"
-                                + section["content"]
-                            )
-                            break
-
-                if default_footer:
-                    draft_sections.append({
-                        "section": SECTION_FOOTER,
-                        "content": default_footer,
-                    })
-
-                all_entry_ids = []
-                for cluster in selected_clusters:
-                    for eid in cluster["entry_ids"]:
-                        if eid not in all_entry_ids:
-                            all_entry_ids.append(eid)
-
-                # Entries from the draft this one replaces go back to New
-                # (they used to stay Queued forever).
-                previous_ids = _current_draft_entry_ids()
-                new_keys = {str(e) for e in all_entry_ids}
-                released = release_entries(
-                    spreadsheet,
-                    [e for e in previous_ids if str(e) not in new_keys],
-                )
-
-                _set_draft_sections(draft_sections)
-                st.session_state[SK_SECTION_ENTRY_MAP] = {
-                    c["cluster_name"]: c["entry_ids"]
-                    for c in selected_clusters
+        # Reminders. An entry that already has a Summary in the sheet (for
+        # example from the research agent) keeps it; Gemini covers the rest.
+        reminders = {}
+        needs_summary = []
+        for eid, entry in draft_entries.items():
+            existing = str(entry.get("Summary", "") or "").strip()
+            if existing:
+                reminders[str(eid)] = {
+                    "summary": existing, "key_points": [], "read_page": True,
                 }
-                st.session_state[SK_DRAFT_ENTRIES_LOOKUP] = entries_lookup
-                st.session_state[SK_DRAFT_ENTRY_IDS] = all_entry_ids
-                st.session_state[SK_DRAFT_CLUSTERS] = selected_clusters
-                # A new draft has no affiliate section yet.
-                st.session_state.pop(SK_AFFILIATE_BOOK_TITLES, None)
-                st.session_state.pop(SK_AFFILIATE_SUGGESTIONS, None)
+            elif str(entry.get("URL", "") or "").strip():
+                needs_summary.append(entry)
+        reminder_error = None
+        if needs_summary:
+            with st.spinner("Gemini is writing reminders for each link..."):
+                from gemini import summarize_entries
+                summaries, reminder_error = summarize_entries(needs_summary, pages)
+            if summaries:
+                reminders.update(summaries)
+            elif reminder_error is None:
+                reminder_error = "Gemini isn't configured (no API key)."
 
-                batch_update_backlog_statuses(
-                    spreadsheet, all_entry_ids, "Queued"
-                )
-                # Save right away, so the draft and its entry list survive a
-                # reload even if nothing is edited.
-                _persist_draft(draft_sections)
-                st.cache_data.clear()
-                msg = "Draft generated! Edit it below."
-                if released:
-                    msg += (
-                        f" {len(released)} entries from the previous draft "
-                        "went back to New."
-                    )
-                st.success(msg)
+        all_entry_ids = list(draft_entries.keys())
+
+        # Entries from the draft this one replaces go back to New
+        # (they used to stay Queued forever).
+        previous_ids = _current_draft_entry_ids()
+        new_keys = {str(e) for e in all_entry_ids}
+        released = release_entries(
+            spreadsheet,
+            [e for e in previous_ids if str(e) not in new_keys],
+        )
+
+        _set_draft_sections(draft_sections)
+        st.session_state[SK_SECTION_ENTRY_MAP] = {
+            c["cluster_name"]: c["entry_ids"]
+            for c in selected_clusters
+        }
+        st.session_state[SK_DRAFT_ENTRIES_LOOKUP] = draft_entries
+        st.session_state[SK_DRAFT_ENTRY_IDS] = all_entry_ids
+        st.session_state[SK_DRAFT_CLUSTERS] = selected_clusters
+        st.session_state[SK_DRAFT_REMINDERS] = reminders
+        st.session_state[SK_DRAFT_TITLES] = url_titles
+        # A new draft has no affiliate section yet.
+        st.session_state.pop(SK_AFFILIATE_BOOK_TITLES, None)
+        st.session_state.pop(SK_AFFILIATE_SUGGESTIONS, None)
+
+        batch_update_backlog_statuses(spreadsheet, all_entry_ids, "Queued")
+        # Save right away, so the draft and its entry list survive a reload
+        # even if nothing is edited.
+        _persist_draft(draft_sections)
+        st.cache_data.clear()
+        msg = "Draft ready. Your reflections are in the boxes below."
+        if released:
+            msg += (
+                f" {len(released)} entries from the previous draft "
+                "went back to New."
+            )
+        st.success(msg)
+        if reminder_error:
+            st.warning(
+                "The draft is fine, but the reminders under each box couldn't "
+                f"be written: {reminder_error}"
+            )
 
 
 def _autosave_draft():
@@ -807,6 +858,31 @@ def _autosave_draft():
         st.toast("Draft autosaved")
     except Exception as e:  # noqa: BLE001 - autosave must never break editing
         st.toast(f"Autosave failed: {e}", icon="⚠️")
+
+
+def _render_reminders(entry_ids, draft_entries):
+    """Collapsed panel of per-link reminders under a section's box."""
+    reminders = st.session_state.get(SK_DRAFT_REMINDERS) or {}
+    titles = st.session_state.get(SK_DRAFT_TITLES) or {}
+    linked = [
+        eid for eid in entry_ids
+        if str((draft_entries.get(eid) or {}).get("URL", "") or "").strip()
+    ]
+    if not linked:
+        return
+    with st.expander(f"Reminders: what these {len(linked)} links were about"):
+        for eid in linked:
+            url = str(draft_entries[eid].get("URL", "")).strip()
+            title = titles.get(url) or fallback_title(url)
+            st.markdown(f"**[{title}]({url})**")
+            note = reminders.get(str(eid))
+            if not note:
+                st.caption("No reminder for this one.")
+                continue
+            if note.get("summary"):
+                st.write(note["summary"])
+            for point in note.get("key_points") or []:
+                st.markdown(f"- {point}")
 
 
 def _render_draft_editor():
@@ -846,21 +922,12 @@ def _render_draft_editor():
             "content": edited_content,
         })
 
-        # Show original reflections for reference (if mapping exists)
+        # Reminders: what each linked source was about, written by Gemini
+        # (or taken from the sheet's Summary column). They sit under your
+        # writing, collapsed, and never go into the draft.
         entry_ids_for_section = section_entry_map.get(section["section"], [])
         if entry_ids_for_section and draft_entries:
-            with st.expander(
-                f"Your reflections ({len(entry_ids_for_section)} entries)"
-            ):
-                for eid in entry_ids_for_section:
-                    entry = draft_entries.get(eid, {})
-                    if entry:
-                        url = entry.get("URL", "")
-                        reflection = entry.get("Reflection", "No reflection")
-                        if url:
-                            st.markdown(f"**{url}**")
-                        st.caption(reflection)
-                        st.markdown("---")
+            _render_reminders(entry_ids_for_section, draft_entries)
 
     return edited_sections
 
@@ -998,22 +1065,8 @@ def _render_affiliate_step():
             if not picked:
                 st.warning("Select at least one book to insert.")
             else:
-                lines = [f"## {SECTION_AFFILIATE}\n"]
-                affiliate_titles = []
-                for book in picked:
-                    title = book["title"]
-                    link = book.get("link", "")
-                    desc = book.get("description", "")
-                    affiliate_titles.append(title)
-
-                    if link:
-                        lines.append(f"> [{title}]({link})\n")
-                    else:
-                        lines.append(f"> **{title}** *(add affiliate link in Settings)*\n")
-                    if desc:
-                        lines.append(f"{desc}\n")
-
-                affiliate_content = "\n".join(lines)
+                affiliate_titles = [book["title"] for book in picked]
+                affiliate_content = format_affiliate(picked)
 
                 # Start from the text as shown, so edits made just before
                 # clicking Insert are kept.
@@ -1021,9 +1074,11 @@ def _render_affiliate_step():
                     s for s in _current_sections()
                     if s["section"] != SECTION_AFFILIATE
                 ]
+                # The pick goes after your items, ahead of the Closing and
+                # Footer boxes.
                 footer_idx = next(
                     (i for i, s in enumerate(sections)
-                     if s["section"] == SECTION_FOOTER),
+                     if s["section"] in (SECTION_CLOSING, SECTION_FOOTER)),
                     None
                 )
                 new_section = {
@@ -1042,7 +1097,7 @@ def _render_affiliate_step():
                 except Exception as e:  # noqa: BLE001
                     st.warning(f"Inserted, but saving the draft failed: {e}")
                 st.success(
-                    f"Inserted {len(picked)} book(s) as 'Affiliate Picks' section!"
+                    f"Inserted {len(picked)} affiliate pick(s) above the Closing box."
                 )
                 st.rerun()
 
@@ -1117,18 +1172,6 @@ def _render_draft_actions(edited_sections):
         conf_col1, conf_col2 = st.columns(2)
         with conf_col1:
             if st.button("Yes, Publish"):
-                # Capture the source for the cross-post handoff BEFORE we clear
-                # draft state. We use the Intro section if present (typically
-                # the most cross-post-worthy hook) and fall back to the full
-                # concatenated draft.
-                intro_section = next(
-                    (s["content"] for s in edited_sections
-                     if s["section"] == SECTION_INTRO),
-                    "",
-                )
-                full_text = "\n\n".join(s["content"] for s in edited_sections)
-                source_for_xp = intro_section or full_text
-
                 publish_warnings = []
                 episode_id = publish_episode(
                     spreadsheet,
@@ -1144,11 +1187,9 @@ def _render_draft_actions(edited_sections):
                 )
                 for key in DRAFT_SESSION_KEYS:
                     st.session_state.pop(key, None)
-                # Flash payload for the post-publish "Cross-Post This Episode"
-                # handoff. Read once on the next render of Cluster & Draft.
+                # Flash payload, read on the next render of Cluster & Draft.
                 st.session_state[SK_JUST_PUBLISHED] = {
                     "episode_id": episode_id,
-                    "source_content": source_for_xp,
                     "warnings": publish_warnings,
                 }
                 st.cache_data.clear()
@@ -1162,10 +1203,68 @@ def _render_draft_actions(edited_sections):
     if st.session_state.get(SK_SHOW_PREVIEW, False):
         st.divider()
         st.subheader("Preview")
-        full_markdown = "\n\n".join(
-            section["content"] for section in edited_sections
-        )
-        st.markdown(full_markdown)
+        # Same text that gets published: empty boxes (like a blank Closing)
+        # are left out.
+        st.markdown(join_sections(edited_sections))
+
+
+def _render_substack_link_form(key_prefix, default_episode=None):
+    """
+    Link a published episode to its Substack post. This writes the post's
+    URL into the archive copy in the corpus repo (the substack_url field).
+    It used to happen only as a side effect of cross-posting.
+    """
+    options = {}
+    try:
+        for ep in read_published_episodes(spreadsheet):
+            try:
+                eid = int(ep.get("Episode_ID"))
+            except (TypeError, ValueError):
+                continue
+            # Newest first; if an ID was ever used twice, keep the newest.
+            options.setdefault(eid, f"#{eid}: {str(ep.get('Title', ''))[:70]}")
+    except Exception as e:  # noqa: BLE001
+        st.caption(f"Couldn't load your episodes: {e}")
+        return
+    if not options:
+        st.caption("No published episodes yet.")
+        return
+
+    ids = list(options)
+    index = ids.index(default_episode) if default_episode in ids else 0
+    episode_id = st.selectbox(
+        "Episode", ids, index=index, format_func=options.get,
+        key=f"{key_prefix}_substack_episode",
+    )
+    url = st.text_input(
+        "Substack post link", key=f"{key_prefix}_substack_url",
+        placeholder="https://alyn.substack.com/p/...",
+    )
+    if st.button("Save link", key=f"{key_prefix}_substack_save",
+                 disabled=not url.strip()):
+        try:
+            outcome = update_corpus_substack_url(
+                spreadsheet, episode_id, url.strip(),
+                get_corpus_github_config(),
+            )
+        except Exception as e:  # noqa: BLE001
+            st.error(f"Saving the link failed: {e}")
+            return
+        messages = {
+            "updated": ("success", "Link saved to the archive copy."),
+            "not_configured": (
+                "warning",
+                "The corpus repo isn't set up in secrets, so there's nowhere "
+                "to save the link.",
+            ),
+            "no_episode": ("warning", "That episode isn't in Published_Episodes."),
+            "no_file": (
+                "warning",
+                "There's no archive copy for that episode in the corpus repo.",
+            ),
+        }
+        kind, text = messages.get(outcome, ("info", "Nothing changed."))
+        getattr(st, kind)(text)
 
 
 # --- Page: Cluster & Draft (main coordinator) ---
@@ -1175,13 +1274,14 @@ def render_cluster_and_draft():
     Workflow:
     1. Click "Cluster Links" → Gemini groups your New/Reviewed entries into topics
     2. Review clusters, uncheck any you want to skip
-    3. Click "Generate Draft" → Gemini writes a newsletter draft
+    3. Click "Generate Draft" → the draft is built from your reflections,
+       with Gemini's reminders about each link underneath
     4. Edit the draft sections, save to Google Sheets
     5. Come back later (even on a different device) to resume editing
     """
     st.header("Cluster & Draft")
 
-    # --- Post-publish flash: offer Cross-Post handoff once ---
+    # --- Post-publish flash, with the Substack link step ---
     just_pub = st.session_state.get(SK_JUST_PUBLISHED)
     if just_pub:
         st.success(
@@ -1192,24 +1292,14 @@ def render_cluster_and_draft():
             st.error(warning)
         with st.container(border=True):
             st.markdown(
-                "**Cross-post this episode to LinkedIn and Threads?** "
-                "We'll pre-fill the source content. You'll add the Substack URL "
-                "after you publish on Substack."
+                "**Once it's live on Substack, paste the post's link here** "
+                "so the archive copy points to it. You can also do this later "
+                "in Settings."
             )
-            if st.button("Cross-Post This Episode", type="primary",
-                         key="xp_handoff_btn"):
-                st.session_state[SK_XP_SOURCE] = just_pub["source_content"]
-                st.session_state[SK_XP_EPISODE_ID] = just_pub["episode_id"]
-                st.session_state[SK_XP_FROM_EPISODE] = True
-                st.session_state[SK_XP_SUBSTACK_URL] = ""
-                # Clear any leftover preview drafts from a prior session
-                st.session_state.pop(SK_XP_LINKEDIN_DRAFT, None)
-                st.session_state.pop(SK_XP_THREADS_DRAFT, None)
-                st.session_state.pop(SK_XP_LAST_RESULT, None)
-                st.session_state.pop(SK_JUST_PUBLISHED, None)
-                st.session_state[_SK_NAVIGATE_TO] = PAGE_CROSS_POST
-                st.rerun()
-            if st.button("Dismiss", key="xp_dismiss_btn"):
+            _render_substack_link_form(
+                "flash", default_episode=just_pub["episode_id"]
+            )
+            if st.button("Dismiss", key="just_published_dismiss"):
                 st.session_state.pop(SK_JUST_PUBLISHED, None)
                 st.rerun()
 
@@ -1559,376 +1649,15 @@ def render_settings():
     """Settings page for configuring newsletter defaults and book ledger."""
     st.header("Settings")
     _render_boilerplate_settings()
+    st.divider()
+    st.subheader("Link an Episode to Its Substack Post")
+    st.caption(
+        "Saves the post's link into that episode's archive copy in the "
+        "corpus repo."
+    )
+    _render_substack_link_form("settings")
     _render_book_ledger()
     _render_credentials_status()
-
-
-# --- Page: Cross-Post -------------------------------------------------------
-
-
-def _render_threads_char_counter(content):
-    """Show per-segment char counts for a Threads draft, with over-limit warnings."""
-    from cross_post import split_threads_content
-    segments = split_threads_content(content)
-    if not segments:
-        st.caption(f"0 / {THREADS_CHAR_LIMIT} chars")
-        return
-    if len(segments) == 1:
-        n = len(segments[0])
-        if n > THREADS_CHAR_LIMIT:
-            st.error(
-                f"{n} / {THREADS_CHAR_LIMIT} chars — over the limit "
-                f"by {n - THREADS_CHAR_LIMIT}. Threads will reject this."
-            )
-        else:
-            st.caption(f"{n} / {THREADS_CHAR_LIMIT} chars")
-        return
-    # Multi-segment thread
-    rows = []
-    any_over = False
-    for i, seg in enumerate(segments, 1):
-        n = len(seg)
-        marker = "❗" if n > THREADS_CHAR_LIMIT else "✓"
-        any_over = any_over or (n > THREADS_CHAR_LIMIT)
-        rows.append(f"{marker} Segment {i}: {n} / {THREADS_CHAR_LIMIT}")
-    summary = " · ".join(rows)
-    if any_over:
-        st.error(f"Thread of {len(segments)}: {summary}")
-    else:
-        st.caption(f"Thread of {len(segments)}: {summary}")
-
-
-def render_cross_post():
-    """Cross-Post page: draft, preview, edit, and post to LinkedIn + Threads."""
-    st.header("Cross-Post")
-    st.caption(
-        "Draft LinkedIn and Threads posts in Alyn's voice from any source "
-        "content (a newsletter excerpt, an article, or a raw idea). "
-        "Phase 1: post immediately. Scheduling lands in Phase 2."
-    )
-
-    # --- Episode attachment ---
-    # An episode can be attached two ways: the post-publish handoff pre-sets
-    # SK_XP_EPISODE_ID (which this picker picks up as its default), or you
-    # choose one here any time afterward. Attaching an episode is what lets
-    # the corpus file's substack_url get backfilled after posting, so this
-    # picker is what makes that possible outside the publish session.
-    ep_options = {0: "— None (ad-hoc post) —"}
-    try:
-        for ep in read_published_episodes(spreadsheet):
-            eid = ep.get("Episode_ID")
-            if eid in (None, ""):
-                continue
-            try:
-                eid_int = int(eid)
-            except (TypeError, ValueError):
-                continue
-            # Episodes come newest first. If an ID was ever used twice, keep
-            # the newest one rather than letting the older row overwrite it.
-            ep_options.setdefault(
-                eid_int, f"#{eid} — {str(ep.get('Title', ''))[:70]}"
-            )
-    except Exception as e:
-        st.caption(f"Could not load episodes for the picker: {e}")
-
-    try:
-        current_ep = int(st.session_state.get(SK_XP_EPISODE_ID) or 0)
-    except (TypeError, ValueError):
-        current_ep = 0
-    option_keys = list(ep_options.keys())
-
-    selected_ep = st.selectbox(
-        "Attach to episode",
-        options=option_keys,
-        index=option_keys.index(current_ep) if current_ep in option_keys else 0,
-        format_func=lambda k: ep_options[k],
-        help=(
-            "Attaching an episode backfills that issue's archive file with the "
-            "Substack URL after you post. Leave as None for an ad-hoc post."
-        ),
-    )
-    st.session_state[SK_XP_EPISODE_ID] = selected_ep or ""
-    from_episode = bool(selected_ep)
-
-    # --- Source content + Substack URL ---
-    # Bind text widgets directly to the SK_XP_* keys via `key=` so that other
-    # flows (the post-publish handoff) can set values via st.session_state and
-    # have them appear in the widget on the next render.
-    if SK_XP_SOURCE not in st.session_state:
-        st.session_state[SK_XP_SOURCE] = ""
-    if SK_XP_SUBSTACK_URL not in st.session_state:
-        st.session_state[SK_XP_SUBSTACK_URL] = ""
-
-    source = st.text_area(
-        "Source content",
-        height=180,
-        key=SK_XP_SOURCE,
-        placeholder="Paste a newsletter excerpt, article, or raw idea here...",
-    )
-
-    substack_url = st.text_input(
-        "Substack URL" + (" (required)" if from_episode else " (optional)"),
-        key=SK_XP_SUBSTACK_URL,
-        placeholder="https://yournewsletter.substack.com/p/your-post-slug",
-        help=(
-            "Required when cross-posting an episode — the post needs to "
-            "link back. Optional for ad-hoc posts."
-            if from_episode else
-            "Optional. If provided, LinkedIn appends 'Full post: <url>' and "
-            "Threads will fit the URL in its 500-char budget."
-        ),
-    )
-
-    # --- Channels + authoring mode ---
-    ch_col, mode_col = st.columns([1, 2])
-    with ch_col:
-        st.markdown("**Post to**")
-        st.session_state.setdefault(SK_XP_POST_LINKEDIN, True)
-        st.session_state.setdefault(SK_XP_POST_THREADS, True)
-        post_linkedin = st.checkbox("LinkedIn", key=SK_XP_POST_LINKEDIN)
-        post_threads = st.checkbox("Threads", key=SK_XP_POST_THREADS)
-    with mode_col:
-        write_mode = st.radio(
-            "Post content",
-            options=[XP_MODE_AI, XP_MODE_FREEHAND],
-            key=SK_XP_WRITE_MODE,
-            horizontal=True,
-            help=(
-                f"'{XP_MODE_AI}' drafts the selected posts via Gemini. "
-                f"'{XP_MODE_FREEHAND}' gives you empty boxes and never calls "
-                "the API — no tokens used."
-            ),
-        )
-    freehand = write_mode == XP_MODE_FREEHAND
-
-    if not (post_linkedin or post_threads):
-        st.warning("Select at least one channel to post to.")
-
-    # --- Generate Previews ---
-    gen_col, dry_col = st.columns([2, 1])
-    with gen_col:
-        if freehand:
-            st.caption(
-                "Freehand mode — write your posts below. No AI calls, no tokens used."
-            )
-        elif st.button(
-            "Generate Previews", type="primary", key="xp_generate_btn",
-            disabled=not source.strip() or not (post_linkedin or post_threads),
-            help="Asks Gemini to draft the selected posts in kinney-voice.",
-        ):
-            from gemini import generate_linkedin_preview, generate_threads_preview
-            # Only generate for channels actually being posted to — an
-            # unchecked channel shouldn't cost a Gemini call.
-            li_text = th_text = None
-            li_err = th_err = None
-            if post_linkedin:
-                with st.spinner("Drafting LinkedIn post..."):
-                    li_text, li_err = generate_linkedin_preview(
-                        source.strip(), substack_url.strip(),
-                    )
-            if post_threads:
-                with st.spinner("Drafting Threads post..."):
-                    th_text, th_err = generate_threads_preview(
-                        source.strip(), substack_url.strip(),
-                    )
-            failed = (
-                (post_linkedin and li_text is None)
-                or (post_threads and th_text is None)
-            )
-            if failed:
-                msg = "Preview generation failed."
-                err = li_err or th_err
-                if err:
-                    msg += f"\n\n**Error:** `{err}`"
-                else:
-                    msg += " Check that GEMINI_API_KEY is configured."
-                st.error(msg)
-            else:
-                if post_linkedin:
-                    st.session_state[SK_XP_LINKEDIN_DRAFT] = li_text
-                if post_threads:
-                    st.session_state[SK_XP_THREADS_DRAFT] = th_text
-                st.session_state.pop(SK_XP_LAST_RESULT, None)
-                st.success("Previews ready. Edit below, then Post Now.")
-    with dry_col:
-        dry_run = st.toggle(
-            "Dry run",
-            value=st.session_state.get(SK_XP_DRY_RUN, True),
-            key="xp_dry_run_toggle",
-            help=(
-                "ON: log the would-be payload but don't actually post. "
-                "Use this until you've finished OAuth setup."
-            ),
-        )
-        st.session_state[SK_XP_DRY_RUN] = dry_run
-
-    # --- Editable Previews ---
-    li_draft = st.session_state.get(SK_XP_LINKEDIN_DRAFT)
-    th_draft = st.session_state.get(SK_XP_THREADS_DRAFT)
-
-    # In freehand mode the boxes are the starting point, so show them straight
-    # away rather than waiting on a generation step that never happens.
-    if freehand:
-        st.session_state.setdefault(SK_XP_LINKEDIN_DRAFT, "")
-        st.session_state.setdefault(SK_XP_THREADS_DRAFT, "")
-
-    if freehand or li_draft is not None or th_draft is not None:
-        st.divider()
-        st.subheader("Write Posts" if freehand else "Edit Previews")
-
-        # Only surface the channels being posted to.
-        if post_linkedin and post_threads:
-            li_col, th_col = st.columns(2)
-        else:
-            li_col = th_col = st.container()
-
-        li_edited = ""
-        th_edited = ""
-
-        if post_linkedin:
-            with li_col:
-                st.markdown("**LinkedIn**")
-                li_edited = st.text_area(
-                    "LinkedIn post",
-                    height=320,
-                    key=SK_XP_LINKEDIN_DRAFT,
-                    label_visibility="collapsed",
-                )
-                words = len([w for w in li_edited.split() if w.strip()])
-                st.caption(f"{words} words · {len(li_edited)} chars")
-
-        if post_threads:
-            with th_col:
-                st.markdown("**Threads**")
-                th_edited = st.text_area(
-                    "Threads post",
-                    height=320,
-                    key=SK_XP_THREADS_DRAFT,
-                    label_visibility="collapsed",
-                    help=(
-                        f"Hard cap: {THREADS_CHAR_LIMIT} chars per segment. Use "
-                        "'---THREAD---' on its own line to split into a thread."
-                    ),
-                )
-                _render_threads_char_counter(th_edited)
-
-        # --- Post Now ---
-        st.divider()
-
-        # Hard gate: episode flow requires Substack URL
-        gate_blocked = from_episode and not substack_url.strip()
-        if gate_blocked:
-            st.warning(
-                "Substack URL is required to cross-post an episode. "
-                "Paste it above to enable Post Now."
-            )
-
-        # Threads hard limit gate (only when actually posting to Threads)
-        from cross_post import threads_segments_within_limit
-        threads_ok = True
-        if post_threads:
-            threads_ok, _ = threads_segments_within_limit(th_edited)
-            if not threads_ok:
-                st.warning(
-                    "One or more Threads segments exceed the 500-char limit. "
-                    "Edit the post until the counter goes green."
-                )
-
-        # After a real post, the same text can't go to the same channel
-        # again by accident (a second click, or a click after a rerun).
-        # A channel that failed can still be retried on its own.
-        posted_before = st.session_state.get(SK_XP_POSTED_FINGERPRINT) or {}
-        repeats = []
-        if not dry_run:
-            if (post_linkedin and li_edited.strip()
-                    and posted_before.get(CHANNEL_LINKEDIN) == li_edited.strip()):
-                repeats.append("LinkedIn")
-            if (post_threads and th_edited.strip()
-                    and posted_before.get(CHANNEL_THREADS) == th_edited.strip()):
-                repeats.append("Threads")
-        already_posted = bool(repeats)
-        if already_posted:
-            st.info(
-                f"{' and '.join(repeats)} already has this exact post. Untick "
-                "it to post only to the other channel, change the text, or "
-                "press Reset to allow it again."
-            )
-
-        post_disabled = (
-            gate_blocked
-            or not threads_ok
-            or not (post_linkedin or post_threads)
-            or not (li_edited.strip() or th_edited.strip())
-            or already_posted
-        )
-
-        post_col, reset_col = st.columns([2, 1])
-        with post_col:
-            mode_label = "Post Now (Dry Run)" if dry_run else "Post Now"
-            if st.button(
-                mode_label, type="primary", key="xp_post_now_btn",
-                disabled=post_disabled,
-            ) and not already_posted:
-                from cross_post import post_now
-                episode_id = str(st.session_state.get(SK_XP_EPISODE_ID, ""))
-                with st.spinner("Posting..."):
-                    result = post_now(
-                        spreadsheet,
-                        source_content=source.strip(),
-                        substack_url=substack_url.strip(),
-                        linkedin_content=li_edited.strip() if post_linkedin else "",
-                        threads_content=th_edited.strip() if post_threads else "",
-                        episode_id=episode_id,
-                        dry_run=dry_run,
-                    )
-                st.session_state[SK_XP_LAST_RESULT] = result
-                if not dry_run:
-                    sent = {
-                        CHANNEL_LINKEDIN: li_edited.strip(),
-                        CHANNEL_THREADS: th_edited.strip(),
-                    }
-                    posted_now = dict(posted_before)
-                    for channel, outcome in result["channels"].items():
-                        if outcome["status"] == "posted":
-                            posted_now[channel] = sent.get(channel, "")
-                    st.session_state[SK_XP_POSTED_FINGERPRINT] = posted_now
-
-                # Backfill the corpus file's substack_url now that we have
-                # it — triggered by receiving the URL, not by post success.
-                if episode_id and substack_url.strip():
-                    try:
-                        update_corpus_substack_url(
-                            spreadsheet, episode_id, substack_url.strip(),
-                            get_corpus_github_config(),
-                        )
-                    except Exception as e:
-                        st.warning(
-                            f"Corpus URL backfill failed (logged, not blocking): {e}"
-                        )
-
-        with reset_col:
-            if st.button("Reset", key="xp_reset_btn"):
-                for key in XP_SESSION_KEYS:
-                    st.session_state.pop(key, None)
-                st.rerun()
-
-    # --- Last Post Result ---
-    last_result = st.session_state.get(SK_XP_LAST_RESULT)
-    if last_result:
-        st.divider()
-        st.subheader(f"Last attempt (CrossPost #{last_result['crosspost_id']})")
-        for channel, outcome in last_result["channels"].items():
-            label = "LinkedIn" if channel == CHANNEL_LINKEDIN else "Threads"
-            status = outcome["status"]
-            if status == "posted":
-                if outcome["url"].startswith("[DRY RUN"):
-                    st.info(f"**{label}:** dry-run logged — `{outcome['url']}`")
-                else:
-                    st.success(f"**{label}:** posted — [view post]({outcome['url']})")
-            elif status == "failed":
-                st.error(f"**{label}:** failed — {outcome['error']}")
-            elif status == "skipped":
-                st.caption(f"**{label}:** skipped (no content)")
 
 
 # --- Page Routing ---
@@ -1939,7 +1668,5 @@ elif page == PAGE_ADD_CONTENT:
     render_ingest_form()
 elif page == PAGE_CLUSTER_DRAFT:
     render_cluster_and_draft()
-elif page == PAGE_CROSS_POST:
-    render_cross_post()
 elif page == PAGE_SETTINGS:
     render_settings()

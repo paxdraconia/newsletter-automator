@@ -80,7 +80,7 @@ def test_frontmatter_matches_schema(github, published):
     assert fm["slug"] == "your-lms-is-just-a-system-of-record"
     assert fm["status"] == "published"
     assert fm["episode_id"] == published
-    assert fm["substack_url"] == ""      # backfilled later by the cross-post flow
+    assert fm["substack_url"] == ""      # backfilled later from the Substack link form
     assert fm["affiliate_books"] == ["Map It — Cathy Moore"]
     assert fm["tags"] == []
     assert fm["positions"] == []          # Sprint 2 owns this; never set at publish

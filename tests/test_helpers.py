@@ -10,7 +10,6 @@ writing different filenames for the same title.
 import pytest
 
 from conftest import seed_published_episode
-from config import _normalize_person_urn
 from sheets import _slugify, compute_fallback_title, read_published_episodes
 
 INTRO = {"section": "Intro", "content": ""}
@@ -42,18 +41,6 @@ def test_fallback_title_on_empty_sections():
 ])
 def test_slugify(title, expected):
     assert _slugify(title) == expected
-
-
-@pytest.mark.parametrize("value,expected", [
-    ("abc123def4", "urn:li:person:abc123def4"),
-    ("urn:li:person:abc123def4", "urn:li:person:abc123def4"),
-    ("  abc123def4  ", "urn:li:person:abc123def4"),
-    ("", ""),
-    (None, None),
-])
-def test_normalize_person_urn(value, expected):
-    """LinkedIn's setup flow surfaces a bare member id; /author needs the URN."""
-    assert _normalize_person_urn(value) == expected
 
 
 def test_read_published_episodes_is_newest_first(spreadsheet):

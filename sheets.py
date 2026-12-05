@@ -15,16 +15,15 @@ import json
 import logging
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import gspread
 import requests
 import yaml
+from draft_format import join_sections
 from constants import (
     SECTION_INTRO, SECTION_FOOTER, SECTION_CLOSING, SECTION_AFFILIATE,
-    XP_STATUS_PENDING, XP_STATUS_PROCESSING, XP_STATUS_POSTED,
-    XP_STATUS_FAILED, XP_STATUS_CANCELLED, CROSS_POST_CHANNELS,
 )
 
 logger = logging.getLogger(__name__)
@@ -62,25 +61,9 @@ EPISODES_HEADERS = ["Episode_ID", "Publish_Date", "Title", "Entry_IDs", "Affilia
 DRAFT_META_TAB = "Draft_Meta"
 DRAFT_META_HEADERS = ["Key", "Value"]
 
-# Cross-poster tabs (v2)
-PENDING_XP_TAB = "Pending_CrossPosts"
-PENDING_XP_HEADERS = [
-    "ID", "Episode_ID", "Source_Content", "Substack_URL",
-    "LinkedIn_Content", "LinkedIn_Scheduled_At_UTC", "LinkedIn_Status",
-    "LinkedIn_Post_URL", "LinkedIn_Error",
-    "Threads_Content", "Threads_Scheduled_At_UTC", "Threads_Status",
-    "Threads_Post_URL", "Threads_Error",
-    "Created_At_UTC", "Last_Attempted_At_UTC", "Retry_Count", "Dry_Run",
-]
-
-XP_LOG_TAB = "CrossPost_Log"
-XP_LOG_HEADERS = [
-    "Log_ID", "CrossPost_ID", "Channel", "Fired_At_UTC",
-    "Result", "Post_URL", "Error_Message", "Was_Dry_Run",
-]
-
-XP_ARCHIVE_TAB = "CrossPost_Archive"
-XP_ARCHIVE_HEADERS = PENDING_XP_HEADERS  # Same shape, different tab
+# The Pending_CrossPosts, CrossPost_Log and CrossPost_Archive tabs belonged to
+# the Cross-Post page, which was removed in December 2026. Existing tabs and
+# their rows are left as they are; the app just no longer creates or uses them.
 
 # All tabs and their headers, grouped for easy iteration
 ALL_TABS = {
@@ -90,9 +73,6 @@ ALL_TABS = {
     CONFIG_TAB: CONFIG_HEADERS,
     EPISODES_TAB: EPISODES_HEADERS,
     DRAFT_META_TAB: DRAFT_META_HEADERS,
-    PENDING_XP_TAB: PENDING_XP_HEADERS,
-    XP_LOG_TAB: XP_LOG_HEADERS,
-    XP_ARCHIVE_TAB: XP_ARCHIVE_HEADERS,
 }
 
 
@@ -745,8 +725,8 @@ def read_published_episodes(spreadsheet, limit=25):
     """
     Returns recent published episodes as a list of dicts, newest first.
 
-    Used by the Cross-Post page's episode picker so an episode can be attached
-    to a cross-post at any time — not just in the unbroken browser session
+    Used by the "Link an episode to its Substack post" picker, so the link
+    can be added any time after publishing, not just in the browser session
     right after publishing.
     """
     worksheet = spreadsheet.worksheet(EPISODES_TAB)
@@ -848,8 +828,8 @@ def publish_episode(
     # Clear the draft
     clear_draft(spreadsheet)
 
-    # Return the episode ID so callers (e.g., the cross-post handoff) can link
-    # the published episode to a follow-up cross-post.
+    # Return the episode ID so the success screen can offer to add the
+    # episode's Substack link.
     return next_id
 
 
@@ -909,7 +889,7 @@ def _write_corpus_issue(
         "slug": slug,
         "status": "published",
         "episode_id": episode_id,
-        "substack_url": "",  # backfilled later by the cross-post flow
+        "substack_url": "",  # backfilled once the Substack link is added in the app
         "sources": sources,
         "affiliate_books": affiliate_book_titles or [],
         "tags": [],
@@ -918,7 +898,9 @@ def _write_corpus_issue(
     fm_yaml = yaml.safe_dump(
         frontmatter, sort_keys=False, allow_unicode=True, default_flow_style=False
     )
-    body = "\n\n".join(s["content"] for s in sections)
+    # Empty sections (a blank Closing, say) are skipped so they don't leave
+    # stray blank lines in the archived issue.
+    body = join_sections(sections)
     content = f"---\n{fm_yaml}---\n\n{body}\n"
 
     filename = f"{date_str}-{slug}.md"
@@ -944,19 +926,22 @@ def _write_corpus_issue(
 def update_corpus_substack_url(spreadsheet, episode_id, substack_url, corpus_github):
     """
     Backfills the substack_url frontmatter field on an already-published
-    corpus issue, once the cross-post flow captures the real Substack URL.
+    corpus issue, once the Substack link is added in the app.
 
     The corpus filename isn't stored anywhere — it's reconstructed from
     Published_Episodes' Title + Publish_Date, the same inputs
     _write_corpus_issue() used to build it in the first place, so no new
     state is needed to find the file again.
+
+    Returns "updated", or why nothing changed: "not_configured",
+    "no_episode" or "no_file".
     """
     corpus_github = corpus_github or {}
     token = corpus_github.get("token")
     repo = corpus_github.get("repo")
     branch = corpus_github.get("branch", "master")
     if not token or not repo or not episode_id or not substack_url:
-        return  # Not configured, or nothing to backfill.
+        return "not_configured"  # Not configured, or nothing to backfill.
 
     episodes_ws = spreadsheet.worksheet(EPISODES_TAB)
     matching = [
@@ -964,7 +949,7 @@ def update_corpus_substack_url(spreadsheet, episode_id, substack_url, corpus_git
         if str(row.get("Episode_ID")) == str(episode_id)
     ]
     if not matching:
-        return
+        return "no_episode"
 
     # If an ID was ever handed out twice, the newest row is the one just
     # published, so use the last match.
@@ -981,7 +966,7 @@ def update_corpus_substack_url(spreadsheet, episode_id, substack_url, corpus_git
 
     get_resp = requests.get(api_url, headers=headers, params={"ref": branch}, timeout=15)
     if get_resp.status_code == 404:
-        return  # Corpus file doesn't exist (e.g. corpus write wasn't configured at publish time).
+        return "no_file"  # Corpus file doesn't exist (e.g. corpus write wasn't configured at publish time).
     if not get_resp.ok:
         raise RuntimeError(
             f"GitHub API error ({get_resp.status_code}) fetching {filename}: "
@@ -1016,299 +1001,4 @@ def update_corpus_substack_url(spreadsheet, episode_id, substack_url, corpus_git
             f"GitHub API error ({put_resp.status_code}) updating {filename}: "
             f"{put_resp.text[:300]}"
         )
-
-
-# --- Cross-Poster Operations ---
-# These functions manage the Pending_CrossPosts and CrossPost_Log tabs that
-# back the LinkedIn/Threads cross-poster (v2). Conventions:
-#   * All timestamp columns are UTC ISO 8601. The UI converts to user TZ at the edge.
-#   * Status enum per channel: pending → processing → posted | failed | cancelled.
-#   * "Post Now" flow writes a row at status=processing, then transitions to
-#     posted/failed in the same request — same code path the Phase 2 cron uses.
-
-
-def _utc_now_iso():
-    """Returns the current UTC time as a string the sheet stores cleanly."""
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _next_id(worksheet):
-    """Largest ID in column A plus one (row counts repeat IDs after deletes)."""
-    return next_numeric_id(worksheet.get_all_values())
-
-
-def add_pending_crosspost(
-    spreadsheet,
-    *,
-    source_content,
-    substack_url,
-    linkedin_content,
-    linkedin_scheduled_at_utc,
-    threads_content,
-    threads_scheduled_at_utc,
-    episode_id="",
-    dry_run=False,
-    initial_status=XP_STATUS_PENDING,
-):
-    """
-    Append a new cross-post row.
-
-    Used by both the scheduling flow (status=pending) and the Phase 1 post-now
-    flow (status=processing — caller will transition to posted/failed
-    immediately after the API call).
-
-    Args:
-        spreadsheet: The active spreadsheet
-        source_content: Raw text used to generate previews (for audit)
-        substack_url: Optional URL appended to the post body
-        linkedin_content: The LinkedIn post text
-        linkedin_scheduled_at_utc: UTC ISO timestamp ("" for post-now)
-        threads_content: The Threads post text (single segment or thread)
-        threads_scheduled_at_utc: UTC ISO timestamp ("" for post-now)
-        episode_id: Optional Episode_ID linking to Published_Episodes
-        dry_run: If True, the cron logs the payload but skips API calls
-        initial_status: pending (default) or processing (post-now flow)
-
-    Returns:
-        The new row's ID (int).
-    """
-    worksheet = spreadsheet.worksheet(PENDING_XP_TAB)
-    new_id = _next_id(worksheet)
-    now = _utc_now_iso()
-
-    # Both channels start at the same status. If a channel has no content
-    # (user only wants one), we mark it cancelled so the cron skips it.
-    li_status = initial_status if linkedin_content else XP_STATUS_CANCELLED
-    th_status = initial_status if threads_content else XP_STATUS_CANCELLED
-
-    row = [
-        new_id,
-        episode_id or "",
-        _text(source_content or ""),
-        _text(substack_url or ""),
-        _text(linkedin_content or ""),
-        linkedin_scheduled_at_utc or "",
-        li_status,
-        "",  # LinkedIn_Post_URL
-        "",  # LinkedIn_Error
-        _text(threads_content or ""),
-        threads_scheduled_at_utc or "",
-        th_status,
-        "",  # Threads_Post_URL
-        "",  # Threads_Error
-        now,  # Created_At_UTC
-        "",   # Last_Attempted_At_UTC
-        0,    # Retry_Count
-        "TRUE" if dry_run else "FALSE",
-    ]
-    worksheet.append_row(row, value_input_option="USER_ENTERED")
-    return new_id
-
-
-def read_pending_crossposts(spreadsheet, *, include_terminal=False):
-    """
-    Read all cross-post rows.
-
-    Args:
-        spreadsheet: The active spreadsheet
-        include_terminal: If False (default), exclude rows whose BOTH channels
-                          are in a terminal state (posted/failed/cancelled).
-                          Useful for the UI's "Pending" view.
-
-    Returns:
-        List of dicts (one per row).
-    """
-    worksheet = spreadsheet.worksheet(PENDING_XP_TAB)
-    records = worksheet.get_all_records()
-
-    if include_terminal:
-        return records
-
-    terminal = {XP_STATUS_POSTED, XP_STATUS_FAILED, XP_STATUS_CANCELLED}
-    return [
-        r for r in records
-        if not (r.get("LinkedIn_Status") in terminal
-                and r.get("Threads_Status") in terminal)
-    ]
-
-
-def _row_for_crosspost(spreadsheet, crosspost_id):
-    """Find the sheet row number for a crosspost ID. Returns None if missing."""
-    worksheet = spreadsheet.worksheet(PENDING_XP_TAB)
-    cell = worksheet.find(str(crosspost_id), in_column=1)
-    return cell.row if cell else None
-
-
-def update_crosspost_status(
-    spreadsheet, crosspost_id, channel,
-    *, status=None, post_url=None, error_message=None,
-    last_attempted=True, increment_retry=False,
-):
-    """
-    Update the channel-specific status fields for a cross-post row.
-
-    Only the fields you pass are updated. Pass status=None to leave it alone
-    (e.g., if you only want to record an error message after a retry).
-
-    Args:
-        spreadsheet: The active spreadsheet
-        crosspost_id: The ID column value of the row to update
-        channel: "linkedin" or "threads"
-        status: New status (pending/processing/posted/failed/cancelled)
-        post_url: URL of the published post (on success)
-        error_message: Error string (on failure)
-        last_attempted: If True, stamp Last_Attempted_At_UTC = now
-        increment_retry: If True, bump Retry_Count by 1
-    """
-    if channel not in CROSS_POST_CHANNELS:
-        raise ValueError(f"Unknown channel: {channel}")
-
-    sheet_row = _row_for_crosspost(spreadsheet, crosspost_id)
-    if sheet_row is None:
-        return
-
-    worksheet = spreadsheet.worksheet(PENDING_XP_TAB)
-    prefix = "LinkedIn" if channel == "linkedin" else "Threads"
-    cells = []
-
-    def _add(col_name, value):
-        col = PENDING_XP_HEADERS.index(col_name) + 1
-        cells.append(gspread.Cell(row=sheet_row, col=col, value=value))
-
-    # update_cells below is RAW: error messages and URLs are stored as text.
-    if status is not None:
-        _add(f"{prefix}_Status", status)
-    if post_url is not None:
-        _add(f"{prefix}_Post_URL", post_url)
-    if error_message is not None:
-        _add(f"{prefix}_Error", error_message)
-    if last_attempted:
-        _add("Last_Attempted_At_UTC", _utc_now_iso())
-    if increment_retry:
-        retry_col = PENDING_XP_HEADERS.index("Retry_Count") + 1
-        current = worksheet.cell(sheet_row, retry_col).value
-        cells.append(gspread.Cell(
-            row=sheet_row, col=retry_col, value=int(current or 0) + 1
-        ))
-
-    if cells:
-        worksheet.update_cells(cells, value_input_option="RAW")
-
-
-def claim_crosspost(spreadsheet, crosspost_id, channel):
-    """
-    Atomically claim a row for processing.
-
-    Reads the current channel status. If still 'pending', flips to 'processing'
-    and stamps Last_Attempted_At_UTC. Returns True on successful claim, False
-    if another worker already claimed it (or it's no longer pending).
-
-    Used by the Phase 2 cron to prevent double-posting under overlapping runs.
-    Phase 1 post-now flow doesn't strictly need this, but routing through the
-    same helper keeps behavior consistent.
-    """
-    if channel not in CROSS_POST_CHANNELS:
-        raise ValueError(f"Unknown channel: {channel}")
-
-    sheet_row = _row_for_crosspost(spreadsheet, crosspost_id)
-    if sheet_row is None:
-        return False
-
-    worksheet = spreadsheet.worksheet(PENDING_XP_TAB)
-    prefix = "LinkedIn" if channel == "linkedin" else "Threads"
-    status_col = PENDING_XP_HEADERS.index(f"{prefix}_Status") + 1
-
-    current_status = worksheet.cell(sheet_row, status_col).value
-    if current_status != XP_STATUS_PENDING:
-        return False
-
-    update_crosspost_status(
-        spreadsheet, crosspost_id, channel,
-        status=XP_STATUS_PROCESSING, last_attempted=True,
-    )
-    return True
-
-
-def cancel_crosspost(spreadsheet, crosspost_id, channel=None):
-    """
-    Cancel a pending cross-post. If channel is None, cancels both channels.
-
-    Cancelled rows stay in the sheet for audit. The cron skips any row whose
-    target channel status is not 'pending'.
-    """
-    channels = [channel] if channel else list(CROSS_POST_CHANNELS)
-    for ch in channels:
-        update_crosspost_status(
-            spreadsheet, crosspost_id, ch,
-            status=XP_STATUS_CANCELLED, last_attempted=False,
-        )
-
-
-def update_crosspost_content(
-    spreadsheet, crosspost_id,
-    *, linkedin_content=None, threads_content=None,
-    linkedin_scheduled_at_utc=None, threads_scheduled_at_utc=None,
-    substack_url=None,
-):
-    """
-    Update the editable fields on a pending cross-post row.
-
-    Only fields passed (not None) are updated. Used by the Pending Posts view
-    to let the user fix typos or reschedule before the cron fires.
-    """
-    sheet_row = _row_for_crosspost(spreadsheet, crosspost_id)
-    if sheet_row is None:
-        return
-
-    worksheet = spreadsheet.worksheet(PENDING_XP_TAB)
-    cells = []
-
-    def _add(col_name, value):
-        col = PENDING_XP_HEADERS.index(col_name) + 1
-        cells.append(gspread.Cell(row=sheet_row, col=col, value=value))
-
-    if linkedin_content is not None:
-        _add("LinkedIn_Content", linkedin_content)
-    if threads_content is not None:
-        _add("Threads_Content", threads_content)
-    if linkedin_scheduled_at_utc is not None:
-        _add("LinkedIn_Scheduled_At_UTC", linkedin_scheduled_at_utc)
-    if threads_scheduled_at_utc is not None:
-        _add("Threads_Scheduled_At_UTC", threads_scheduled_at_utc)
-    if substack_url is not None:
-        _add("Substack_URL", substack_url)
-
-    if cells:
-        # RAW so edited post text is stored exactly as typed.
-        worksheet.update_cells(cells, value_input_option="RAW")
-
-
-def log_crosspost_attempt(
-    spreadsheet, crosspost_id, channel, *,
-    result, post_url="", error_message="", was_dry_run=False,
-):
-    """
-    Append an entry to CrossPost_Log for a fire attempt.
-
-    Args:
-        spreadsheet: The active spreadsheet
-        crosspost_id: The Pending_CrossPosts row this attempt is for
-        channel: "linkedin" or "threads"
-        result: "posted" | "failed" | "dry_run" | "retry_scheduled"
-        post_url: Returned URL on success
-        error_message: Error string on failure
-        was_dry_run: True if this was a dry-run pass
-    """
-    worksheet = spreadsheet.worksheet(XP_LOG_TAB)
-    log_id = _next_id(worksheet)
-    row = [
-        log_id,
-        crosspost_id,
-        channel,
-        _utc_now_iso(),
-        result,
-        _text(post_url),
-        _text(error_message),
-        "TRUE" if was_dry_run else "FALSE",
-    ]
-    worksheet.append_row(row, value_input_option="USER_ENTERED")
+    return "updated"
