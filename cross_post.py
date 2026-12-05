@@ -220,10 +220,21 @@ def _post_to_threads_real(content: str) -> str:
         segments[0], token=token, user_id=user_id,
     )
     parent_id = first_id
-    for segment in segments[1:]:
-        parent_id, _ = _post_threads_segment(
-            segment, token=token, user_id=user_id, reply_to_id=parent_id,
-        )
+    for number, segment in enumerate(segments[1:], start=2):
+        try:
+            parent_id, _ = _post_threads_segment(
+                segment, token=token, user_id=user_id, reply_to_id=parent_id,
+            )
+        except Exception as exc:
+            # The earlier segments are already public. Say so plainly, so a
+            # retry doesn't post them a second time without warning.
+            raise CrossPostError(
+                f"Segments 1 to {number - 1} of {len(segments)} are already "
+                f"live on Threads (first post: {first_url}). Segment {number} "
+                f"failed: {exc}. Posting again would repeat the live "
+                "segments, so delete them on Threads first or add the rest "
+                "there by hand."
+            ) from exc
 
     return first_url
 

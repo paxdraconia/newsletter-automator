@@ -115,6 +115,20 @@ def _get_secret(name):
         return None
 
 
+def get_sheet_id(publication_name):
+    """
+    Optional Google Sheet ID for a publication, from the secret
+    <PUBLICATION>_SHEET_ID (for example NERDOUT_SHEET_ID). The ID is the long
+    string in the sheet's URL between /d/ and /edit.
+
+    When set, the app opens the sheet by ID instead of searching Drive by
+    name, which is faster and can't pick up a copy with the same name.
+    Returns None when not set, and the app falls back to the name.
+    """
+    value = _get_secret(f"{publication_name.upper()}_SHEET_ID")
+    return str(value).strip() if value else None
+
+
 # Every credential the app expects, grouped by the feature that needs it.
 # Used only by the Settings > Credentials status diagnostic.
 EXPECTED_SECRETS = {

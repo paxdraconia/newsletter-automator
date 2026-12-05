@@ -35,6 +35,16 @@ SK_SHOW_PREVIEW = "show_preview"
 SK_CONFIRM_PUBLISH = "confirm_publish"
 SK_AFFILIATE_SUGGESTIONS = "affiliate_suggestions"
 SK_AFFILIATE_BOOK_TITLES = "affiliate_book_titles"
+SK_DRAFT_CLUSTERS = "draft_clusters"     # Clusters the current draft was built from
+SK_CLUSTER_MISSING = "cluster_missing"   # Entry IDs Gemini left out of every cluster
+
+# Counters that are bumped (never reset) so widgets get fresh keys when their
+# content is replaced. A keyed Streamlit widget ignores a new value= once its
+# key exists, which is why a regenerated draft used to show the old text and
+# a new clustering run kept the previous run's checkbox ticks.
+SK_DRAFT_VERSION = "_draft_version"
+SK_CLUSTER_RUN = "_cluster_run"
+SK_AFFILIATE_RUN = "_affiliate_run"
 
 # Cross-poster session keys
 SK_XP_SOURCE = "xp_source_content"
@@ -48,6 +58,20 @@ SK_XP_LAST_RESULT = "xp_last_result"     # Last post_now result for inline feedb
 SK_XP_WRITE_MODE = "xp_write_mode"       # XP_MODE_AI or XP_MODE_FREEHAND
 SK_XP_POST_LINKEDIN = "xp_post_linkedin"  # Channel opt-in checkbox
 SK_XP_POST_THREADS = "xp_post_threads"    # Channel opt-in checkbox
+SK_XP_POSTED_FINGERPRINT = "xp_posted_fingerprint"  # What was last really posted
+
+# Cross-post widget keys whose text should survive switching pages. Streamlit
+# deletes a widget's state when the page that draws it isn't shown, which is
+# how drafted posts vanished after a trip to another page.
+XP_PERSISTED_WIDGET_KEYS = [
+    SK_XP_SOURCE,
+    SK_XP_SUBSTACK_URL,
+    SK_XP_LINKEDIN_DRAFT,
+    SK_XP_THREADS_DRAFT,
+    SK_XP_WRITE_MODE,
+    SK_XP_POST_LINKEDIN,
+    SK_XP_POST_THREADS,
+]
 
 # Cross-post content authoring modes. Freehand skips Gemini entirely so
 # writing your own post doesn't burn tokens.
@@ -72,6 +96,8 @@ DRAFT_SESSION_KEYS = [
     SK_CONFIRM_PUBLISH,
     SK_AFFILIATE_SUGGESTIONS,
     SK_AFFILIATE_BOOK_TITLES,
+    SK_DRAFT_CLUSTERS,
+    SK_CLUSTER_MISSING,
 ]
 
 # Keys to clear when resetting a cross-post draft
@@ -84,6 +110,7 @@ XP_SESSION_KEYS = [
     SK_XP_EPISODE_ID,
     SK_XP_LAST_RESULT,
     SK_XP_WRITE_MODE,
+    SK_XP_POSTED_FINGERPRINT,
 ]
 
 # --- Content categories ---
