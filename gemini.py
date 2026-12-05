@@ -7,7 +7,9 @@ This module handles all interactions with the Gemini API. The Streamlit UI
 How it works:
 - We send the user's collected links and reflections to Gemini
 - Gemini groups them into topic clusters (semantic similarity)
-- Later, Gemini generates a newsletter draft from selected clusters
+- For each link in a draft, Gemini writes a short reminder of what the
+  source was about (summary + key points). It never writes the draft itself:
+  see draft_format.py.
 """
 
 import json
@@ -16,14 +18,7 @@ import requests
 from bs4 import BeautifulSoup
 from google import genai
 from config import get_gemini_api_key
-from constants import (
-    GEMINI_MODEL,
-    THREADS_CHAR_LIMIT,
-    THREADS_SEGMENT_DELIMITER,
-    LINKEDIN_TARGET_MIN_WORDS,
-    LINKEDIN_TARGET_MAX_WORDS,
-)
-from kinney_voice import load_kinney_voice
+from constants import GEMINI_MODEL
 
 logger = logging.getLogger(__name__)
 
@@ -73,18 +68,23 @@ def get_gemini_client():
     return genai.Client(api_key=api_key)
 
 
-def fetch_url_title(url):
-    """
-    Fetches the HTML <title> tag from a URL.
+# How much page text to send Gemini per link. Enough for the gist of an
+# article or a podcast's show notes, small enough to keep one call cheap.
+PAGE_TEXT_LIMIT = 6000
 
-    Returns the title string, or None if it can't be fetched (timeout,
-    non-HTML page, connection error, etc.). Wrapped in try/except so
-    it never crashes the app.
+
+def fetch_page(url):
     """
+    Fetches a page's <title> and its readable text.
+
+    Returns {"title": str|None, "text": str}. Never raises: a timeout, a
+    non-HTML page or a blocked request just gives {"title": None, "text": ""}.
+    """
+    empty = {"title": None, "text": ""}
     try:
         response = requests.get(
             url,
-            timeout=5,
+            timeout=8,
             headers={
                 "User-Agent": (
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -95,50 +95,65 @@ def fetch_url_title(url):
             allow_redirects=True,
         )
         response.raise_for_status()
-
-        # Only parse HTML content
-        content_type = response.headers.get("Content-Type", "")
-        if "html" not in content_type:
-            return None
+        if "html" not in response.headers.get("Content-Type", ""):
+            return empty
 
         soup = BeautifulSoup(response.text, "html.parser")
-        title_tag = soup.find("title")
-        if title_tag:
-            # Use .get_text() instead of .string — .string returns None when
-            # the <title> tag has nested elements (common on YouTube, news sites)
-            text = title_tag.get_text(strip=True)
-            if text:
-                return text
-        return None
+        title = None
+        if soup.find("title"):
+            # get_text, not .string: .string is None when <title> has
+            # nested elements (common on YouTube and news sites).
+            title = soup.find("title").get_text(strip=True) or None
+
+        description = ""
+        meta = soup.find("meta", attrs={"name": "description"}) or soup.find(
+            "meta", attrs={"property": "og:description"}
+        )
+        if meta and meta.get("content"):
+            description = meta["content"].strip()
+
+        for tag in soup(["script", "style", "noscript", "nav", "header", "footer", "aside", "form"]):
+            tag.decompose()
+        body = soup.find("article") or soup.find("main") or soup.body or soup
+        text = " ".join(body.get_text(" ", strip=True).split())
+        if description and description not in text:
+            text = f"{description} {text}"
+        return {"title": title, "text": text[:PAGE_TEXT_LIMIT]}
     except Exception:
-        return None
+        return empty
 
 
-def fetch_all_titles(entries_lookup):
+def fetch_url_title(url):
+    """The page's <title>, or None. Kept for callers that only need the title."""
+    return fetch_page(url)["title"]
+
+
+def fetch_all_pages(entries_lookup):
     """
-    Fetches HTML titles for all entries in the lookup dict.
+    Fetches title and text for every distinct URL in the entries, in parallel.
 
-    Args:
-        entries_lookup: A dict mapping entry ID -> entry dict (each has a 'URL' key)
-
-    Returns:
-        A dict mapping URL -> title string (or None if fetch failed)
+    Returns {url: {"title": str|None, "text": str}}.
     """
     urls = []
     for entry in entries_lookup.values():
-        url = entry.get("URL", "")
+        url = str(entry.get("URL", "") or "").strip()
         if url and url not in urls:
             urls.append(url)
     if not urls:
         return {}
 
-    # Fetch in parallel: one at a time with a 5 second timeout meant a draft
-    # with a dozen slow sites waited a minute before Gemini even started.
+    # Parallel: one at a time meant a draft with a dozen slow sites waited
+    # a minute before anything else happened.
     from concurrent.futures import ThreadPoolExecutor
 
     with ThreadPoolExecutor(max_workers=min(8, len(urls))) as pool:
-        titles = list(pool.map(fetch_url_title, urls))
-    return dict(zip(urls, titles))
+        pages = list(pool.map(fetch_page, urls))
+    return dict(zip(urls, pages))
+
+
+def fetch_all_titles(entries_lookup):
+    """{url: title or None} for every URL in the entries."""
+    return {url: page["title"] for url, page in fetch_all_pages(entries_lookup).items()}
 
 
 UNCLUSTERED_NAME = "Unclustered"
@@ -389,249 +404,98 @@ Return ALL books, even those with low relevance scores.
     return _call_gemini(client, prompt, response_schema, "suggestions")
 
 
-def generate_draft(selected_clusters, entries_lookup, url_titles=None, publication_name="Nerd Out"):
+def summarize_entries(entries, pages, publication_name="Nerd Out"):
     """
-    Takes selected clusters and their entries, and asks Gemini to generate
-    a structured Markdown newsletter draft.
+    Asks Gemini for a short reminder of what each linked article or podcast
+    was about: one or two sentences, then two or three key points.
+
+    These are reminders for Alyn while he writes. They are shown beside the
+    draft and never become part of it. Gemini gets the page text we fetched
+    (it can't open links itself) and is told to report only what the source
+    says, with no commentary. The reflection is deliberately not sent, so the
+    reminder can't drift into rewriting his take.
 
     Args:
-        selected_clusters: A list of cluster dicts from cluster_entries()
-        entries_lookup: A dict mapping entry ID -> entry dict
-        url_titles: Optional dict mapping URL -> article title string.
-                    If provided, Gemini will use article titles as link text.
+        entries: list of backlog entry dicts (ID, URL, ...)
+        pages: {url: {"title": str|None, "text": str}} from fetch_all_pages()
 
-    Returns:
-        A list of section dicts on success:
-        [
-            {"section": "Intro", "content": "Welcome to this week's..."},
-            {"section": "AI in Education", "content": "## AI in Education\\n..."},
-            {"section": "Closing", "content": "That's a wrap..."}
-        ]
-        Returns (result, error) tuple. On failure, result is None and error
-        is a string. Returns (None, None) if the API key is not configured.
+    Returns (result, error). result is
+        {str(entry_id): {"summary": str, "key_points": [str], "read_page": bool}}
+    Entries with no URL are skipped. (None, None) if no API key.
     """
+    with_urls = [e for e in entries if str(e.get("URL", "") or "").strip()]
+    if not with_urls:
+        return {}, None
+
     client = get_gemini_client()
     if not client:
         return None, None
 
-    # Build the cluster details for the prompt
-    clusters_text = ""
-    for cluster in selected_clusters:
-        clusters_text += f"\n### {cluster['cluster_name']}\n"
-        clusters_text += f"Theme: {cluster['description']}\n"
-        clusters_text += "Entries:\n"
-        for eid in cluster["entry_ids"]:
-            entry = entries_lookup.get(eid, {})
-            if entry:
-                url = entry.get('URL', 'N/A')
-                clusters_text += f"- URL: {url}\n"
-                # Include the fetched article title if available
-                if url_titles:
-                    title = url_titles.get(url)
-                    if title:
-                        clusters_text += f"  Article Title: {title}\n"
-                clusters_text += (
-                    f"  Reflection: {entry.get('Reflection', 'N/A')}\n"
-                    f"  Category: {entry.get('Category', 'N/A')}\n"
-                )
+    blocks = []
+    for entry in with_urls:
+        url = str(entry["URL"]).strip()
+        page = pages.get(url) or {}
+        text = (page.get("text") or "").strip()
+        blocks.append(
+            f"### ID {entry['ID']}\n"
+            f"URL: {url}\n"
+            f"Title: {page.get('title') or '(unknown)'}\n"
+            f"Page text:\n{text if text else '(the page could not be read)'}\n"
+        )
 
-    prompt = f"""You are writing a newsletter called "{publication_name}" — a curated digest
-for curious people who love learning about tech, science, culture, and more.
+    prompt = f"""You are helping the writer of a newsletter called "{publication_name}"
+remember what each source he saved was about. He writes all of the newsletter
+himself. Your notes are private reminders for him, shown next to his draft.
 
-The tone is: enthusiastic but not hype-y, smart but accessible, like a friend
-who reads a lot and wants to share the best stuff they found this week.
+For each source below, write:
+- summary: one or two plain sentences on what the article or podcast is about.
+- key_points: two or three short points the source itself makes.
 
-Here are the topic clusters and their entries:
-{clusters_text}
+Rules:
+- Report only what the source says. No opinions, no commentary, no advice,
+  no "why this matters", no hype, no calls to action.
+- Plain, neutral wording. No em dashes.
+- If the page text says "(the page could not be read)" or is too thin to tell,
+  set read_page to false, base the summary on the title only, start it with
+  "From the title only:", and give no key points.
+- Return one item per source, using its ID.
 
-Generate a complete newsletter draft in Markdown with these sections:
+Sources:
 
-1. "Intro" — A 2-3 sentence opening that teases the themes in this issue.
-   Make it inviting and energetic.
-
-2. One section per topic cluster (use the cluster name as the section heading).
-   For each section, format EACH entry like this example:
-
-   > [Article Title](https://example.com/article)
-
-   Your 1-2 sentence commentary about why this matters and what the reader
-   should take away from it. Use the curator's reflection as inspiration
-   but write fresh copy.
-
-   Rules for entries:
-   - Start each entry with a blockquote line containing ONLY the linked title
-   - Use the provided Article Title as the link text
-   - If no Article Title was provided, use the Category as the link text
-   - After the blockquote link, add a blank line, then the commentary paragraph
-   - Do NOT embed links inside the commentary text
-
-3. "Closing" — A 1-2 sentence sign-off that encourages readers to share
-   or reply with their own finds.
-
-Important:
-- Use Markdown formatting (## for headings, **bold** for emphasis)
-- Every link MUST be formatted as > [Article Title](URL) on its own blockquote line
-- Never use raw URLs — always use [Title](URL) format
-- Keep each section concise — this is a newsletter, not an essay
-- The total draft should be scannable and fun to read
+{chr(10).join(blocks)}
 """
 
     response_schema = {
         "type": "object",
         "properties": {
-            "sections": {
+            "reminders": {
                 "type": "array",
                 "items": {
                     "type": "object",
                     "properties": {
-                        "section": {
-                            "type": "string",
-                            "description": "The section name",
-                        },
-                        "content": {
-                            "type": "string",
-                            "description": "The Markdown content for this section",
-                        },
+                        "id": {"type": "integer"},
+                        "summary": {"type": "string"},
+                        "key_points": {"type": "array", "items": {"type": "string"}},
+                        "read_page": {"type": "boolean"},
                     },
-                    "required": ["section", "content"],
+                    "required": ["id", "summary", "key_points", "read_page"],
                 },
             }
         },
-        "required": ["sections"],
+        "required": ["reminders"],
     }
 
-    return _call_gemini(client, prompt, response_schema, "sections")
-
-
-# --- Cross-Poster Preview Generators ---
-# Both functions feed the kinney-voice SKILL.md into the prompt so Gemini drafts
-# in Alyn's voice. They return (text, error) tuples for parity with the
-# existing helpers above.
-
-
-def _url_instruction(substack_url, *, channel):
-    """Build the URL-handling clause for a cross-post prompt."""
-    if substack_url:
-        if channel == "linkedin":
-            return f'End with a single line: "Full post: {substack_url}"'
-        # Threads: append the URL on its own line; the 500-char budget includes it.
-        return f'Append the URL "{substack_url}" on a final line within the character budget.'
-    return "Do not include any URL."
-
-
-def generate_linkedin_preview(source_content, substack_url=""):
-    """
-    Generate a LinkedIn post draft in Alyn Kinney's voice.
-
-    Args:
-        source_content: Raw text to draft from (newsletter excerpt, idea, etc.)
-        substack_url: Optional URL to link out to at the end of the post
-
-    Returns:
-        Tuple of (post_text, error). On success, post_text is the draft string.
-        On failure, post_text is None and error is a string.
-        Returns (None, None) if the API key is not configured.
-    """
-    client = get_gemini_client()
-    if not client:
-        return None, None
-
-    voice = load_kinney_voice()
-    url_clause = _url_instruction(substack_url, channel="linkedin")
-
-    prompt = f"""You are writing a LinkedIn post in Alyn Kinney's voice.
-
-VOICE GUIDE (from kinney-voice SKILL.md):
-{voice}
-
-SOURCE CONTENT (newsletter excerpt or idea):
-{source_content}
-
-CONSTRAINTS:
-- {LINKEDIN_TARGET_MIN_WORDS}-{LINKEDIN_TARGET_MAX_WORDS} words target length
-- One detonating opening line
-- Body delivers the insight, not a summary
-- Closes with a door, not a warning
-- {url_clause}
-- No emojis unless they earn their keep
-- No em-dashes (per kinney-voice)
-- No cliche modifier-noun pairs
-
-OUTPUT: Just the post text. No preamble, no explanation, no quotation marks.
-"""
-
-    response_schema = {
-        "type": "object",
-        "properties": {
-            "post": {
-                "type": "string",
-                "description": "The complete LinkedIn post text in kinney-voice.",
-            }
-        },
-        "required": ["post"],
-    }
-
-    return _call_gemini(client, prompt, response_schema, "post")
-
-
-def generate_threads_preview(source_content, substack_url=""):
-    """
-    Generate a Threads post draft in Alyn Kinney's voice.
-
-    Threads has a hard 500-char limit per segment. If the idea doesn't fit in
-    one post, Gemini returns a 2-3 segment thread separated by ---THREAD---.
-
-    Args:
-        source_content: Raw text to draft from
-        substack_url: Optional URL to append at the end
-
-    Returns:
-        Tuple of (post_text, error). post_text uses ---THREAD--- between
-        segments if Gemini chose to thread it. Caller is responsible for
-        splitting and posting as a chain.
-    """
-    client = get_gemini_client()
-    if not client:
-        return None, None
-
-    voice = load_kinney_voice()
-    url_clause = _url_instruction(substack_url, channel="threads")
-
-    prompt = f"""You are writing a Threads post in Alyn Kinney's voice.
-
-VOICE GUIDE (from kinney-voice SKILL.md):
-{voice}
-
-SOURCE CONTENT:
-{source_content}
-
-CONSTRAINTS:
-- HARD LIMIT: {THREADS_CHAR_LIMIT} characters total per segment, including any URL
-- {url_clause}
-- One sharp idea, not a summary
-- Open with the claim, not the setup
-- No em-dashes
-- No throat-clearing
-
-If the idea doesn't fit in {THREADS_CHAR_LIMIT} chars as a single post, output
-a thread of 2-3 segments separated by "{THREADS_SEGMENT_DELIMITER}". Each
-segment must be under {THREADS_CHAR_LIMIT} chars.
-
-OUTPUT: Just the post text. No preamble.
-"""
-
-    response_schema = {
-        "type": "object",
-        "properties": {
-            "post": {
-                "type": "string",
-                "description": (
-                    f"The Threads post text. Use '{THREADS_SEGMENT_DELIMITER}' "
-                    "between segments if threading."
-                ),
-            }
-        },
-        "required": ["post"],
-    }
-
-    return _call_gemini(client, prompt, response_schema, "post")
+    reminders, error = _call_gemini(client, prompt, response_schema, "reminders")
+    if reminders is None:
+        return None, error
+    wanted = {str(e["ID"]) for e in with_urls}
+    result = {}
+    for item in reminders:
+        if str(item.get("id")) not in wanted:
+            continue
+        result[str(item.get("id"))] = {
+            "summary": str(item.get("summary", "")).strip(),
+            "key_points": [str(p).strip() for p in item.get("key_points", []) if str(p).strip()],
+            "read_page": bool(item.get("read_page", True)),
+        }
+    return result, None

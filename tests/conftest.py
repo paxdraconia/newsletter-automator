@@ -27,10 +27,6 @@ from sheets import (  # noqa: E402
     DRAFT_META_TAB,
     DRAFT_TAB,
     EPISODES_TAB,
-    PENDING_XP_HEADERS,
-    PENDING_XP_TAB,
-    XP_LOG_HEADERS,
-    XP_LOG_TAB,
 )
 
 
@@ -127,8 +123,6 @@ class FakeSpreadsheet:
             BOOK_TAB: FakeWorksheet(BOOK_HEADERS),
             DRAFT_TAB: FakeWorksheet(DRAFT_HEADERS),
             DRAFT_META_TAB: FakeWorksheet(DRAFT_META_HEADERS),
-            PENDING_XP_TAB: FakeWorksheet(PENDING_XP_HEADERS),
-            XP_LOG_TAB: FakeWorksheet(XP_LOG_HEADERS),
         }
 
     def worksheet(self, name):

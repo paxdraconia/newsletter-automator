@@ -14,17 +14,14 @@ from zoneinfo import ZoneInfo
 import gspread
 import pytest
 
-import cross_post
 import sheets
 from conftest import FakeSpreadsheet, seed_backlog, seed_published_episode
 from gemini import reconcile_clusters
 from sheets import (
     BACKLOG_TAB,
-    BOOK_TAB,
     DRAFT_META_TAB,
     DRAFT_TAB,
     EPISODES_TAB,
-    PENDING_XP_TAB,
     add_to_backlog,
     add_to_book_ledger,
     batch_update_backlog_statuses,
@@ -76,16 +73,6 @@ def test_publish_does_not_reuse_an_episode_id(spreadsheet):
         seed_published_episode(spreadsheet, eid, "2026-01-01", f"Ep {eid}")
     episode_id = publish_episode(spreadsheet, [{"section": "Intro", "content": "Hi"}], [])
     assert episode_id == 5
-
-
-def test_crosspost_ids_are_largest_plus_one(spreadsheet):
-    ws = spreadsheet.worksheet(PENDING_XP_TAB)
-    ws.append_row([7] + [""] * 17)
-    new_id = sheets.add_pending_crosspost(
-        spreadsheet, source_content="s", substack_url="", linkedin_content="li",
-        linkedin_scheduled_at_utc="", threads_content="", threads_scheduled_at_utc="",
-    )
-    assert new_id == 8
 
 
 # --- Row lookups by ID -------------------------------------------------------
@@ -294,28 +281,6 @@ def test_corpus_date_matches_publish_date(spreadsheet, github, github_config, mo
     )
     assert github.puts[0]["url"].endswith("issues/2026-12-04-late-night.md")
     assert spreadsheet.worksheet(EPISODES_TAB).rows[-1][1].startswith("2026-12-04")
-
-
-def test_threads_partial_failure_names_the_live_segments(monkeypatch):
-    calls = []
-
-    def fake_segment(text, *, token, user_id, reply_to_id=None):
-        calls.append(text)
-        if len(calls) == 3:
-            raise cross_post.CrossPostError("boom")
-        return f"id{len(calls)}", f"https://threads.test/{len(calls)}"
-
-    monkeypatch.setattr(cross_post, "_post_threads_segment", fake_segment)
-    monkeypatch.setattr(
-        cross_post, "get_threads_credentials",
-        lambda: {"long_lived_token": "t", "user_id": "u"},
-    )
-    content = "one\n---THREAD---\ntwo\n---THREAD---\nthree"
-    with pytest.raises(cross_post.CrossPostError) as exc:
-        cross_post._post_to_threads_real(content)
-    msg = str(exc.value)
-    assert "Segments 1 to 2 of 3 are already live" in msg
-    assert "https://threads.test/1" in msg
 
 
 # --- Clusters ------------------------------------------------------------------------
