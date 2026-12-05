@@ -124,12 +124,81 @@ def fetch_all_titles(entries_lookup):
     Returns:
         A dict mapping URL -> title string (or None if fetch failed)
     """
-    url_titles = {}
+    urls = []
     for entry in entries_lookup.values():
         url = entry.get("URL", "")
-        if url and url not in url_titles:
-            url_titles[url] = fetch_url_title(url)
-    return url_titles
+        if url and url not in urls:
+            urls.append(url)
+    if not urls:
+        return {}
+
+    # Fetch in parallel: one at a time with a 5 second timeout meant a draft
+    # with a dozen slow sites waited a minute before Gemini even started.
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=min(8, len(urls))) as pool:
+        titles = list(pool.map(fetch_url_title, urls))
+    return dict(zip(urls, titles))
+
+
+UNCLUSTERED_NAME = "Unclustered"
+
+
+def reconcile_clusters(clusters, entries):
+    """
+    Checks Gemini's clusters against the entries it was given.
+
+    Gemini is told every entry belongs to exactly one cluster, but nothing
+    enforced it: an entry it skipped silently vanished from the page, and an
+    entry in two clusters was queued and published twice. This:
+      * drops IDs that weren't in the input,
+      * keeps an entry only in the first cluster that lists it,
+      * collects skipped entries into an "Unclustered" group, and
+      * makes cluster names unique (they become section names).
+
+    IDs are matched as strings but returned with the type used in `entries`.
+
+    Returns (clusters, missing_ids) where missing_ids are the entries Gemini
+    left out (now in the Unclustered group).
+    """
+    by_key = {str(e["ID"]): e["ID"] for e in entries}
+    seen = set()
+    used_names = set()
+    cleaned = []
+    for cluster in clusters or []:
+        ids = []
+        for raw_id in cluster.get("entry_ids", []):
+            key = str(raw_id)
+            if key in by_key and key not in seen:
+                seen.add(key)
+                ids.append(by_key[key])
+        if not ids:
+            continue
+        name = str(cluster.get("cluster_name") or "Untitled").strip() or "Untitled"
+        base, n = name, 2
+        while name in used_names:
+            name = f"{base} ({n})"
+            n += 1
+        used_names.add(name)
+        cleaned.append({
+            "cluster_name": name,
+            "description": cluster.get("description", ""),
+            "entry_ids": ids,
+        })
+
+    missing = [by_key[k] for k in by_key if k not in seen]
+    if missing:
+        name = UNCLUSTERED_NAME
+        n = 2
+        while name in used_names:
+            name = f"{UNCLUSTERED_NAME} ({n})"
+            n += 1
+        cleaned.append({
+            "cluster_name": name,
+            "description": "Entries Gemini didn't put in any theme.",
+            "entry_ids": missing,
+        })
+    return cleaned, missing
 
 
 def cluster_entries(entries, publication_name="Nerd Out"):

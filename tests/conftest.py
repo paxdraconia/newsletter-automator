@@ -23,9 +23,25 @@ from sheets import (  # noqa: E402
     BOOK_HEADERS,
     BOOK_TAB,
     DRAFT_HEADERS,
+    DRAFT_META_HEADERS,
+    DRAFT_META_TAB,
     DRAFT_TAB,
     EPISODES_TAB,
+    PENDING_XP_HEADERS,
+    PENDING_XP_TAB,
+    XP_LOG_HEADERS,
+    XP_LOG_TAB,
 )
+
+
+def _as_entered(value, value_input_option):
+    """
+    What Sheets stores for a written value. With USER_ENTERED a leading
+    apostrophe means "text" and is dropped; with RAW it is kept.
+    """
+    if value_input_option == "USER_ENTERED" and isinstance(value, str) and value.startswith("'"):
+        return value[1:]
+    return value
 
 EPISODES_HEADERS_FAKE = [
     "Episode_ID", "Publish_Date", "Title", "Entry_IDs", "Affiliate_Books",
@@ -36,6 +52,7 @@ class FakeWorksheet:
     def __init__(self, headers):
         self.headers = list(headers)
         self.rows = [list(headers)]
+        self.writes = []   # value_input_option of every write, for assertions
 
     def get_all_values(self):
         return [list(r) for r in self.rows]
@@ -44,19 +61,25 @@ class FakeWorksheet:
         return [dict(zip(self.rows[0], r)) for r in self.rows[1:]]
 
     def append_row(self, row, value_input_option=None):
-        self.rows.append(list(row))
+        self.writes.append(value_input_option)
+        self.rows.append([_as_entered(v, value_input_option) for v in row])
 
     def row_values(self, n):
         return self.rows[n - 1] if len(self.rows) >= n else []
 
     def update_cells(self, cells, value_input_option=None):
+        self.writes.append(value_input_option)
         for cell in cells:
             self._ensure(cell.row, cell.col)
-            self.rows[cell.row - 1][cell.col - 1] = cell.value
+            self.rows[cell.row - 1][cell.col - 1] = _as_entered(cell.value, value_input_option)
 
     def update_cell(self, row, col, value):
+        # gspread's update_cell writes with USER_ENTERED.
         self._ensure(row, col)
-        self.rows[row - 1][col - 1] = value
+        self.rows[row - 1][col - 1] = _as_entered(value, "USER_ENTERED")
+
+    def delete_rows(self, index):
+        del self.rows[index - 1]
 
     def cell(self, row, col):
         class _Cell:
@@ -83,7 +106,10 @@ class FakeWorksheet:
         self.rows = [self.rows[0]]
 
     def update(self, rows, range_str, value_input_option=None):
-        self.rows = [self.rows[0]] + [list(r) for r in rows]
+        self.writes.append(value_input_option)
+        self.rows = [self.rows[0]] + [
+            [_as_entered(v, value_input_option) for v in r] for r in rows
+        ]
 
     def _ensure(self, row, col):
         while len(self.rows) < row:
@@ -100,6 +126,9 @@ class FakeSpreadsheet:
             BACKLOG_TAB: FakeWorksheet(BACKLOG_HEADERS),
             BOOK_TAB: FakeWorksheet(BOOK_HEADERS),
             DRAFT_TAB: FakeWorksheet(DRAFT_HEADERS),
+            DRAFT_META_TAB: FakeWorksheet(DRAFT_META_HEADERS),
+            PENDING_XP_TAB: FakeWorksheet(PENDING_XP_HEADERS),
+            XP_LOG_TAB: FakeWorksheet(XP_LOG_HEADERS),
         }
 
     def worksheet(self, name):
@@ -184,12 +213,12 @@ def github_config():
 
 
 def seed_backlog(spreadsheet, entries):
-    """entries: [{ID, URL, Reflection, Category}] written as Queued rows."""
+    """entries: [{ID, URL, Reflection, Category, Status?}]; Status defaults to Queued."""
     worksheet = spreadsheet.worksheet(BACKLOG_TAB)
     for entry in entries:
         worksheet.append_row([
-            entry["ID"], "2026-07-26", entry["URL"], entry["Reflection"],
-            entry["Category"], "Queued", "FALSE", "", "",
+            entry["ID"], "2026-07-26", entry.get("URL", ""), entry.get("Reflection", ""),
+            entry.get("Category", ""), entry.get("Status", "Queued"), "FALSE", "", "",
         ])
 
 

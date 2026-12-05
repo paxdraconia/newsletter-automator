@@ -11,9 +11,12 @@ and rows as records.
 """
 
 import base64
+import json
 import logging
+import os
 import re
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 import gspread
 import requests
@@ -51,6 +54,14 @@ CONFIG_HEADERS = ["Setting", "Value"]
 EPISODES_TAB = "Published_Episodes"
 EPISODES_HEADERS = ["Episode_ID", "Publish_Date", "Title", "Entry_IDs", "Affiliate_Books"]
 
+# Everything about the in-progress draft that isn't section text: which
+# backlog entries it was built from, which section each entry landed in, and
+# which affiliate books were inserted. Stored as JSON values so a draft
+# resumed on another device (or after a page reload) still publishes with
+# its entries attached.
+DRAFT_META_TAB = "Draft_Meta"
+DRAFT_META_HEADERS = ["Key", "Value"]
+
 # Cross-poster tabs (v2)
 PENDING_XP_TAB = "Pending_CrossPosts"
 PENDING_XP_HEADERS = [
@@ -78,10 +89,81 @@ ALL_TABS = {
     DRAFT_TAB: DRAFT_HEADERS,
     CONFIG_TAB: CONFIG_HEADERS,
     EPISODES_TAB: EPISODES_HEADERS,
+    DRAFT_META_TAB: DRAFT_META_HEADERS,
     PENDING_XP_TAB: PENDING_XP_HEADERS,
     XP_LOG_TAB: XP_LOG_HEADERS,
     XP_ARCHIVE_TAB: XP_ARCHIVE_HEADERS,
 }
+
+
+# --- Small shared helpers ---
+
+
+def local_now():
+    """
+    The current time in the newsletter's time zone.
+
+    Streamlit Cloud runs in UTC, so a bare datetime.now() stamped evening
+    entries with tomorrow's date. APP_TIMEZONE (an env var, or a top-level
+    Streamlit secret, which Streamlit also exposes as an env var) overrides
+    the default.
+    """
+    tz_name = os.environ.get("APP_TIMEZONE") or "America/Los_Angeles"
+    try:
+        return datetime.now(ZoneInfo(tz_name))
+    except Exception:
+        return datetime.now(ZoneInfo("America/Los_Angeles"))
+
+
+def _text(value):
+    """
+    Protects a free-text value written with USER_ENTERED.
+
+    USER_ENTERED parses values as if typed into the sheet, so a reflection
+    starting with "-" or "=" became a formula (or #ERROR!), and an Entry_IDs
+    list like "1,234" became the number 1234. A leading apostrophe tells
+    Sheets "this is text"; it is not stored as part of the value.
+    """
+    if isinstance(value, str) and value:
+        return "'" + value
+    return value
+
+
+def _as_int(value):
+    """int(value) for anything that looks like a whole number, else None."""
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def next_numeric_id(all_values):
+    """
+    Next ID for a tab whose column A is a numeric ID: the largest existing
+    ID plus one.
+
+    The old rule was "number of rows", which hands out an ID that is already
+    taken as soon as any row is deleted. That is how Published_Episodes ended
+    up with two episode 29s.
+    """
+    ids = [_as_int(row[0]) for row in all_values[1:] if row]
+    ids = [i for i in ids if i is not None]
+    return (max(ids) + 1) if ids else 1
+
+
+def _row_numbers_by_id(worksheet):
+    """{str(ID in column A): sheet row number}. Later duplicates win."""
+    rows = {}
+    for i, row in enumerate(worksheet.get_all_values()[1:], start=2):
+        if row and str(row[0]).strip():
+            key = _as_int(row[0])
+            rows[str(key) if key is not None else str(row[0]).strip()] = i
+    return rows
+
+
+def _id_key(value):
+    key = _as_int(value)
+    return str(key) if key is not None else str(value).strip()
 
 
 def _clear_and_write(worksheet, rows, num_columns):
@@ -103,14 +185,37 @@ def _clear_and_write(worksheet, rows, num_columns):
 
     if rows:
         end_col = chr(ord("A") + num_columns - 1)
+        # RAW: these tabs hold free text (draft sections, settings, JSON).
+        # USER_ENTERED would turn a line starting with "=" or "-" into a
+        # formula, and reformat anything that looks like a date or number.
         worksheet.update(
-            rows, f"A2:{end_col}{1 + len(rows)}", value_input_option="USER_ENTERED"
+            rows, f"A2:{end_col}{1 + len(rows)}", value_input_option="RAW"
         )
+
+
+def open_spreadsheet(client, publication_name, sheet_id=None):
+    """
+    Opens an existing publication sheet. Never creates one.
+
+    If sheet_id is given (the NERDOUT_SHEET_ID secret), the sheet is opened by
+    its ID, which can't be confused with a copy or a same-named file. Otherwise
+    it is opened by name ("NerdOut_DB").
+
+    Raises gspread.SpreadsheetNotFound if it can't be found. The old behaviour
+    was to silently create a new, empty sheet owned by the service account,
+    so a sharing hiccup made the app look like all the data was gone.
+    """
+    if sheet_id:
+        return client.open_by_key(sheet_id)
+    return client.open(f"{publication_name}_DB")
 
 
 def get_or_create_spreadsheet(client, publication_name):
     """
     Opens the Google Sheet for a publication, or creates it if it doesn't exist.
+
+    Only the "Create Publication" button should call this. Everywhere else
+    uses open_spreadsheet(), which never creates anything.
 
     Each publication gets its own sheet named like "NerdOut_DB".
     The "_DB" suffix is a naming convention that lets us auto-discover
@@ -235,13 +340,13 @@ def add_to_backlog(spreadsheet, url, reflection, category, needs_research=False)
         if cell:
             return (False, f"This URL already exists (row {cell.row}). Skipping.")
 
-    # Generate a simple incrementing ID
-    # We count all rows (including header) so row count = next ID
+    # Next ID = largest existing ID + 1, so a deleted row can never cause a
+    # repeated ID.
     all_values = worksheet.get_all_values()
-    next_id = len(all_values)  # Header is row 1, so first entry is ID 1
+    next_id = next_numeric_id(all_values)
 
-    # Current timestamp
-    date_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    # Timestamp in the newsletter's time zone (the server runs in UTC).
+    date_str = local_now().strftime("%Y-%m-%d %H:%M")
 
     # New entries start with status "New"
     status = "New"
@@ -251,30 +356,25 @@ def add_to_backlog(spreadsheet, url, reflection, category, needs_research=False)
     # Parent_ID and Summary are written only by the research agent (Sprint 2),
     # never at capture time.
     row = [
-        next_id, date_str, url, reflection, category, status,
+        next_id, date_str, _text(url), _text(reflection), _text(category), status,
         needs_research_str, "", "",
     ]
 
-    # USER_ENTERED means Google Sheets will parse the values like a human typed them
-    # (so dates look like dates, numbers like numbers, etc.)
+    # USER_ENTERED so the date and TRUE/FALSE are real date and checkbox
+    # values. Free text goes through _text() so it is stored exactly as typed.
     worksheet.append_row(row, value_input_option="USER_ENTERED")
 
     return (True, f"Added entry #{next_id}")
 
 
-def update_backlog_status(spreadsheet, row_number, new_status):
+def update_backlog_status(spreadsheet, entry_id, new_status):
     """
-    Updates the Status column for a specific row in the backlog.
+    Updates the Status column for one backlog entry, found by its ID.
 
-    Args:
-        spreadsheet: The active spreadsheet
-        row_number: The actual row number in the sheet (1-based, including header)
-        new_status: The new status string (e.g., "Reviewed", "Queued")
+    (This used to take a sheet row number computed as ID + 1, which writes to
+    the wrong row as soon as the sheet is sorted or a row is deleted.)
     """
-    worksheet = spreadsheet.worksheet(BACKLOG_TAB)
-    # Status is the 6th column (index 5 in headers, but Sheets uses 1-based)
-    status_col = BACKLOG_HEADERS.index("Status") + 1
-    worksheet.update_cell(row_number, status_col, new_status)
+    batch_update_backlog_statuses(spreadsheet, [entry_id], new_status)
 
 
 # --- Book Ledger Operations ---
@@ -313,10 +413,35 @@ def add_to_book_ledger(spreadsheet, title, link, categories,
             return (False, f"'{title}' already exists (row {cell.row}). Skipping.")
 
     # Last_Used starts empty (set only when used in an episode). Times_Used = 0.
-    row = [title, link, categories, "", 0, description, store]
+    row = [
+        _text(title), _text(link), _text(categories), "", 0,
+        _text(description), _text(store),
+    ]
 
     worksheet.append_row(row, value_input_option="USER_ENTERED")
     return (True, f"Added '{title}' to the Book Ledger.")
+
+
+def find_book_row(spreadsheet, title, link=""):
+    """
+    Sheet row number of a book, matched by Link when it has one, else Title.
+
+    Used instead of "position in the list + 2", which edits or deletes the
+    wrong book once the sheet's order differs from what the page loaded.
+    Returns None if the book isn't there any more.
+    """
+    worksheet = spreadsheet.worksheet(BOOK_TAB)
+    values = worksheet.get_all_values()
+    link_col = BOOK_HEADERS.index("Link")
+    title_col = BOOK_HEADERS.index("Title")
+    for i, row in enumerate(values[1:], start=2):
+        row_link = row[link_col] if len(row) > link_col else ""
+        row_title = row[title_col] if len(row) > title_col else ""
+        if link and row_link == link:
+            return i
+        if not link and row_title == title:
+            return i
+    return None
 
 
 def update_book_ledger_entry(spreadsheet, row_number, updated_fields):
@@ -335,7 +460,8 @@ def update_book_ledger_entry(spreadsheet, row_number, updated_fields):
     for field_name, new_value in updated_fields.items():
         if field_name in editable:
             col_index = BOOK_HEADERS.index(field_name) + 1  # 1-based
-            worksheet.update_cell(row_number, col_index, new_value)
+            # update_cell parses like typing (USER_ENTERED); keep text as text.
+            worksheet.update_cell(row_number, col_index, _text(new_value))
 
 
 def delete_book_ledger_entry(spreadsheet, row_number):
@@ -364,7 +490,7 @@ def update_book_usage(spreadsheet, book_titles):
     worksheet = spreadsheet.worksheet(BOOK_TAB)
     last_used_col = BOOK_HEADERS.index("Last_Used") + 1
     times_used_col = BOOK_HEADERS.index("Times_Used") + 1
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = local_now().strftime("%Y-%m-%d")
 
     for title in book_titles:
         cell = worksheet.find(title, in_column=1)
@@ -424,7 +550,7 @@ def save_draft(spreadsheet, sections):
                   ]
     """
     worksheet = spreadsheet.worksheet(DRAFT_TAB)
-    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+    timestamp = local_now().strftime("%Y-%m-%d %H:%M")
     rows = [[s["section"], s["content"], timestamp] for s in sections]
     _clear_and_write(worksheet, rows, len(DRAFT_HEADERS))
 
@@ -438,17 +564,71 @@ def read_draft(spreadsheet):
         Returns an empty list if no draft exists.
     """
     worksheet = spreadsheet.worksheet(DRAFT_TAB)
-    return worksheet.get_all_records()
+    # get_all_values, not get_all_records: records turns a section that is
+    # just "2026" into a number.
+    values = worksheet.get_all_values()
+    if len(values) < 2:
+        return []
+    headers = values[0]
+    return [
+        dict(zip(headers, row + [""] * (len(headers) - len(row))))
+        for row in values[1:]
+        if any(str(cell).strip() for cell in row)
+    ]
 
 
 def clear_draft(spreadsheet):
     """
-    Deletes all draft content from the Draft_State tab (keeps headers).
+    Deletes all draft content from the Draft_State tab (keeps headers),
+    and the draft's entry list in Draft_Meta.
 
     Use this when you want to start a fresh draft.
     """
     worksheet = spreadsheet.worksheet(DRAFT_TAB)
     _clear_and_write(worksheet, [], len(DRAFT_HEADERS))
+    clear_draft_meta(spreadsheet)
+
+
+def _draft_meta_worksheet(spreadsheet):
+    """The Draft_Meta tab, or None on a sheet that doesn't have it yet."""
+    try:
+        return spreadsheet.worksheet(DRAFT_META_TAB)
+    except (gspread.WorksheetNotFound, KeyError):
+        return None
+
+
+def save_draft_meta(spreadsheet, meta):
+    """
+    Saves the draft's non-text state (entry IDs, section to entries map,
+    affiliate titles) as JSON, one key per row. Replaces whatever was there.
+    """
+    worksheet = _draft_meta_worksheet(spreadsheet)
+    if worksheet is None:
+        return
+    rows = [[key, json.dumps(value)] for key, value in meta.items()]
+    _clear_and_write(worksheet, rows, len(DRAFT_META_HEADERS))
+
+
+def read_draft_meta(spreadsheet):
+    """Returns the saved draft meta as a dict ({} if none or unreadable)."""
+    worksheet = _draft_meta_worksheet(spreadsheet)
+    if worksheet is None:
+        return {}
+    meta = {}
+    for row in worksheet.get_all_values()[1:]:
+        if len(row) < 2 or not str(row[0]).strip():
+            continue
+        try:
+            meta[row[0]] = json.loads(row[1])
+        except (TypeError, ValueError):
+            continue
+    return meta
+
+
+def clear_draft_meta(spreadsheet):
+    worksheet = _draft_meta_worksheet(spreadsheet)
+    if worksheet is not None:
+        _clear_and_write(worksheet, [], len(DRAFT_META_HEADERS))
 
 
 def batch_update_backlog_statuses(spreadsheet, entry_ids, new_status):
@@ -466,17 +646,61 @@ def batch_update_backlog_statuses(spreadsheet, entry_ids, new_status):
     worksheet = spreadsheet.worksheet(BACKLOG_TAB)
     status_col = BACKLOG_HEADERS.index("Status") + 1
 
-    # Build a list of cell updates
-    # Each entry ID maps to sheet row = ID + 1 (header is row 1)
+    # Find each entry's row by its ID in column A. (The old "row = ID + 1"
+    # shortcut wrote to the wrong row once rows were sorted or deleted.)
+    rows_by_id = _row_numbers_by_id(worksheet)
     cells_to_update = []
     for entry_id in entry_ids:
-        sheet_row = int(entry_id) + 1
+        sheet_row = rows_by_id.get(_id_key(entry_id))
+        if sheet_row is None:
+            logger.warning("Backlog entry %s not found; status not changed", entry_id)
+            continue
         cells_to_update.append(
             gspread.Cell(row=sheet_row, col=status_col, value=new_status)
         )
 
     if cells_to_update:
-        worksheet.update_cells(cells_to_update, value_input_option="USER_ENTERED")
+        worksheet.update_cells(cells_to_update, value_input_option="RAW")
+
+
+def release_entries(spreadsheet, entry_ids):
+    """
+    Puts entries that are still Queued back to New. Entries in any other
+    status (Used, Reviewed, ...) are left alone.
+
+    Called when a draft is cleared or regenerated, so its articles go back
+    into the pool instead of being stuck as Queued forever.
+
+    Returns the list of IDs that were released.
+    """
+    wanted = {_id_key(eid) for eid in entry_ids}
+    if not wanted:
+        return []
+    released = [
+        row.get("ID") for row in read_backlog(spreadsheet)
+        if _id_key(row.get("ID")) in wanted and row.get("Status") == "Queued"
+    ]
+    if released:
+        batch_update_backlog_statuses(spreadsheet, released, "New")
+    return released
+
+
+def release_stranded_queued(spreadsheet, keep_ids=()):
+    """
+    Puts every Queued entry that is not part of the current draft back to
+    New. For cleaning up entries stranded by drafts that were cleared or
+    regenerated before this was handled automatically.
+
+    Returns the list of IDs that were released.
+    """
+    keep = {_id_key(eid) for eid in keep_ids}
+    stranded = [
+        row.get("ID") for row in read_backlog(spreadsheet)
+        if row.get("Status") == "Queued" and _id_key(row.get("ID")) not in keep
+    ]
+    if stranded:
+        batch_update_backlog_statuses(spreadsheet, stranded, "New")
+    return stranded
 
 
 # --- Config Operations ---
@@ -547,6 +771,7 @@ def compute_fallback_title(sections):
 def publish_episode(
     spreadsheet, sections, entry_ids, affiliate_book_titles=None,
     episode_title=None, section_entry_map=None, corpus_github=None,
+    warnings=None,
 ):
     """
     Publishes the current draft as an episode.
@@ -572,21 +797,27 @@ def publish_episode(
                        corpus write. See config.get_corpus_github_config().
                        If not provided (or incomplete), the corpus write is
                        skipped entirely.
+        warnings: Optional list. Problems that don't stop the publish (the
+                       corpus write failing) are appended here as strings,
+                       so the page can show them instead of only logging.
     """
     worksheet = spreadsheet.worksheet(EPISODES_TAB)
 
-    # Auto-increment episode ID
+    # Next episode ID = largest existing ID + 1 (row counting repeated an ID
+    # after a row was deleted).
     all_values = worksheet.get_all_values()
-    next_id = len(all_values)  # Same pattern as backlog IDs
+    next_id = next_numeric_id(all_values)
 
     fallback_title = compute_fallback_title(sections)
     title = episode_title.strip() if episode_title and episode_title.strip() else fallback_title
 
-    date_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    published_at = local_now()
+    date_str = published_at.strftime("%Y-%m-%d %H:%M")
     entry_ids_str = ",".join(str(eid) for eid in entry_ids)
     affiliate_str = ",".join(affiliate_book_titles) if affiliate_book_titles else ""
 
-    row = [next_id, date_str, title, entry_ids_str, affiliate_str]
+    # _text() keeps "1,234" (entries 1 and 234) from being read as a number.
+    row = [next_id, date_str, _text(title), _text(entry_ids_str), _text(affiliate_str)]
     worksheet.append_row(row, value_input_option="USER_ENTERED")
 
     # Mark entries as Used (freehand episodes have no entries to mark)
@@ -604,9 +835,15 @@ def publish_episode(
         _write_corpus_issue(
             spreadsheet, next_id, title, sections, entry_ids,
             affiliate_book_titles, section_entry_map, corpus_github,
+            date_str=published_at.strftime("%Y-%m-%d"),
         )
     except Exception as e:
         logger.error("Corpus write failed for episode %s: %s", next_id, e)
+        if warnings is not None:
+            warnings.append(
+                f"Episode {next_id} was published, but saving it to the "
+                f"corpus repo failed: {e}"
+            )
 
     # Clear the draft
     clear_draft(spreadsheet)
@@ -624,7 +861,7 @@ def _slugify(text):
 
 def _write_corpus_issue(
     spreadsheet, episode_id, title, sections, entry_ids,
-    affiliate_book_titles, section_entry_map, corpus_github,
+    affiliate_book_titles, section_entry_map, corpus_github, date_str=None,
 ):
     """
     Commits the published issue to the nerdout-corpus repo as a markdown file
@@ -661,7 +898,9 @@ def _write_corpus_issue(
             "category": backlog_row.get("Category", ""),
         })
 
-    date_str = datetime.now().strftime("%Y-%m-%d")
+    # Same date as Published_Episodes.Publish_Date, which the substack_url
+    # backfill uses to find this file again.
+    date_str = date_str or local_now().strftime("%Y-%m-%d")
     slug = _slugify(title)
 
     frontmatter = {
@@ -727,8 +966,10 @@ def update_corpus_substack_url(spreadsheet, episode_id, substack_url, corpus_git
     if not matching:
         return
 
-    title = matching[0].get("Title", "")
-    date_str = str(matching[0].get("Publish_Date", ""))[:10]
+    # If an ID was ever handed out twice, the newest row is the one just
+    # published, so use the last match.
+    title = matching[-1].get("Title", "")
+    date_str = str(matching[-1].get("Publish_Date", ""))[:10]
     filename = f"{date_str}-{_slugify(title)}.md"
 
     headers = {
@@ -792,8 +1033,8 @@ def _utc_now_iso():
 
 
 def _next_id(worksheet):
-    """Auto-incrementing ID by row count. Header is row 1, so first id = 1."""
-    return len(worksheet.get_all_values())
+    """Largest ID in column A plus one (row counts repeat IDs after deletes)."""
+    return next_numeric_id(worksheet.get_all_values())
 
 
 def add_pending_crosspost(
@@ -843,14 +1084,14 @@ def add_pending_crosspost(
     row = [
         new_id,
         episode_id or "",
-        source_content or "",
-        substack_url or "",
-        linkedin_content or "",
+        _text(source_content or ""),
+        _text(substack_url or ""),
+        _text(linkedin_content or ""),
         linkedin_scheduled_at_utc or "",
         li_status,
         "",  # LinkedIn_Post_URL
         "",  # LinkedIn_Error
-        threads_content or "",
+        _text(threads_content or ""),
         threads_scheduled_at_utc or "",
         th_status,
         "",  # Threads_Post_URL
@@ -934,6 +1175,7 @@ def update_crosspost_status(
         col = PENDING_XP_HEADERS.index(col_name) + 1
         cells.append(gspread.Cell(row=sheet_row, col=col, value=value))
 
+    # update_cells below is RAW: error messages and URLs are stored as text.
     if status is not None:
         _add(f"{prefix}_Status", status)
     if post_url is not None:
@@ -950,7 +1192,7 @@ def update_crosspost_status(
         ))
 
     if cells:
-        worksheet.update_cells(cells, value_input_option="USER_ENTERED")
+        worksheet.update_cells(cells, value_input_option="RAW")
 
 
 def claim_crosspost(spreadsheet, crosspost_id, channel):
@@ -1037,7 +1279,8 @@ def update_crosspost_content(
         _add("Substack_URL", substack_url)
 
     if cells:
-        worksheet.update_cells(cells, value_input_option="USER_ENTERED")
+        # RAW so edited post text is stored exactly as typed.
+        worksheet.update_cells(cells, value_input_option="RAW")
 
 
 def log_crosspost_attempt(
@@ -1064,8 +1307,8 @@ def log_crosspost_attempt(
         channel,
         _utc_now_iso(),
         result,
-        post_url,
-        error_message,
+        _text(post_url),
+        _text(error_message),
         "TRUE" if was_dry_run else "FALSE",
     ]
     worksheet.append_row(row, value_input_option="USER_ENTERED")

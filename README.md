@@ -145,6 +145,7 @@ Long-lived Threads tokens can be refreshed indefinitely *before* they expire —
 | `kinney-voice/SKILL.md` | The kinney-voice style guide (bundled in-repo) |
 | `constants.py` | Shared constants — session keys, section names, defaults |
 | `tests/` | Pytest suite for the data layer (see Running Tests) |
+| `scripts/` | One-off scripts run by hand (OAuth setup, LinkedIn token check). Never collected by pytest |
 | `requirements.txt` | Python dependencies |
 | `.env.template` | Template for local development secrets |
 | `.streamlit/secrets.toml.template` | Template for Streamlit Cloud secrets |
@@ -172,8 +173,9 @@ To use the bulk book import feature, create a `starter_books.json` file in the p
 **"Could not authenticate with Google Sheets"**
 - Make sure your `.env` file exists and `GOOGLE_SERVICE_ACCOUNT_FILE` points to the right JSON file
 
-**"SpreadsheetNotFound"**
-- Make sure your Google Sheet is named exactly `NerdOut_DB` (or `YourPublication_DB`)
+**"Couldn't find the Google Sheet"**
+- The app never creates a sheet on its own (only the Create Publication button does), so a sharing or naming problem stops with this message instead of starting an empty database.
+- Make sure your Google Sheet is named exactly `NerdOut_DB` (or `YourPublication_DB`), or set `NERDOUT_SHEET_ID` in Secrets to open it by ID
 - Make sure you shared it with the service account email (Editor permission)
 
 **"APIError: PERMISSION_DENIED"**

@@ -20,6 +20,7 @@ from config import (
     get_gspread_client,
     get_corpus_github_config,
     get_credentials_diagnostics,
+    get_sheet_id,
     DEFAULT_PUBLICATION,
 )
 from constants import (
@@ -57,9 +58,16 @@ from constants import (
     SK_XP_WRITE_MODE,
     SK_XP_POST_LINKEDIN,
     SK_XP_POST_THREADS,
+    SK_XP_POSTED_FINGERPRINT,
+    XP_PERSISTED_WIDGET_KEYS,
     XP_MODE_AI,
     XP_MODE_FREEHAND,
     SK_JUST_PUBLISHED,
+    SK_DRAFT_CLUSTERS,
+    SK_CLUSTER_MISSING,
+    SK_DRAFT_VERSION,
+    SK_CLUSTER_RUN,
+    SK_AFFILIATE_RUN,
     DRAFT_SESSION_KEYS,
     XP_SESSION_KEYS,
     THREADS_CHAR_LIMIT,
@@ -78,12 +86,18 @@ if os.path.exists(_STARTER_BOOKS_PATH):
         STARTER_BOOKS = json.load(_f)
 else:
     STARTER_BOOKS = []
+import gspread
 from sheets import (
     get_or_create_spreadsheet,
+    open_spreadsheet,
+    release_entries,
+    release_stranded_queued,
+    save_draft_meta,
+    read_draft_meta,
+    find_book_row,
     ensure_tabs,
     read_backlog,
     add_to_backlog,
-    update_backlog_status,
     list_publications,
     save_draft,
     read_draft,
@@ -138,11 +152,28 @@ def load_book_ledger(_spreadsheet, spreadsheet_id):
     return read_book_ledger(_spreadsheet)
 
 
+@st.cache_resource(ttl=3000)
+def open_publication_cached(_client, publication_name, sheet_id):
+    """
+    Opens the publication's sheet once and reuses it, instead of searching
+    Drive for it on every click. Never creates a sheet.
+    """
+    return open_spreadsheet(_client, publication_name, sheet_id)
+
+
 @st.cache_resource(ttl=300)
 def ensure_tabs_cached(_spreadsheet, spreadsheet_id):
     """Ensure tabs exist, cached for 5 minutes. Tabs only need creating once."""
     ensure_tabs(_spreadsheet)
     return True  # cache_resource needs a return value
+
+
+# --- Keep cross-post text across page switches ---
+# Re-assigning a widget's state each run marks it as set by the app, and
+# Streamlit then keeps it even while the Cross-Post page isn't shown.
+for _key in XP_PERSISTED_WIDGET_KEYS:
+    if _key in st.session_state:
+        st.session_state[_key] = st.session_state[_key]
 
 
 # --- Authentication ---
@@ -199,7 +230,6 @@ with st.sidebar.expander("Manage Publications"):
                 c if c.isalnum() or c == "_" else "" for c in new_pub_name
             )
             if clean_name:
-                get_or_create_spreadsheet(client, clean_name)
                 ensure_tabs(get_or_create_spreadsheet(client, clean_name))
                 st.sidebar.success(f"Created '{clean_name}_DB'!")
                 # Clear caches so the dropdown refreshes
@@ -215,14 +245,35 @@ with st.sidebar.expander("Manage Publications"):
 # Wrapped in try/except: if the Google auth token has expired (happens after ~1 hour),
 # the first API call will fail. We catch that, clear the cached client so it
 # re-authenticates, and retry once. This makes the app self-healing.
+#
+# This never creates a sheet. If the sheet can't be found (not shared with the
+# service account, renamed, or a wrong ID), the app stops with a message
+# instead of quietly starting a new empty database.
+_sheet_id = get_sheet_id(selected_pub)
+
+
+def _open_selected_publication():
+    sheet = open_publication_cached(client, selected_pub, _sheet_id)
+    ensure_tabs_cached(sheet, sheet.id)
+    return sheet
+
+
 try:
-    spreadsheet = get_or_create_spreadsheet(client, selected_pub)
-    ensure_tabs_cached(spreadsheet, spreadsheet.id)
-except Exception:
-    st.cache_resource.clear()
-    client = get_gspread_client()
-    spreadsheet = get_or_create_spreadsheet(client, selected_pub)
-    ensure_tabs_cached(spreadsheet, spreadsheet.id)
+    try:
+        spreadsheet = _open_selected_publication()
+    except gspread.SpreadsheetNotFound:
+        raise
+    except Exception:
+        st.cache_resource.clear()
+        client = get_gspread_client()
+        spreadsheet = _open_selected_publication()
+except gspread.SpreadsheetNotFound:
+    where = f"with ID {_sheet_id}" if _sheet_id else f"named '{selected_pub}_DB'"
+    st.error(
+        f"Couldn't find the Google Sheet {where}. Check that it exists and is "
+        "shared with the service account's email address. Nothing was created."
+    )
+    st.stop()
 
 
 # --- Page: Add Content ---
@@ -345,19 +396,27 @@ def render_dashboard():
     met2.metric("Showing", len(filtered_df))
     met3.metric("New", len(df[df["Status"] == "New"]))
 
+    _render_stranded_queued(df)
+
     # --- Valid statuses for the dropdown ---
     valid_statuses = VALID_STATUSES
 
     # --- Editable Data Table ---
     # st.data_editor replaces the old st.dataframe + separate status form.
-    # The "disabled" parameter locks all columns EXCEPT Status.
-    # The Status column becomes a dropdown (SelectboxColumn) — just click to change.
+    # Every column except Status is locked: only Status edits are saved, so
+    # an edit anywhere else would look saved and silently vanish.
+    # The editor's key includes the filters, so changing a filter starts a
+    # fresh edit session. (Edits are tracked by row position, and a pending
+    # edit would otherwise land on whichever entry moved into that position.)
+    editor_key = "backlog_editor_" + str(abs(hash(
+        (tuple(sorted(map(str, status_filter))), tuple(sorted(map(str, category_filter))))
+    )))
     edited_df = st.data_editor(
         filtered_df,
-        key="backlog_editor",
+        key=editor_key,
         width="stretch",
         hide_index=True,
-        disabled=["ID", "Date", "URL", "Reflection", "Category"],
+        disabled=[c for c in filtered_df.columns if c != "Status"],
         column_config={
             "URL": st.column_config.LinkColumn("URL"),
             "ID": st.column_config.NumberColumn("ID", width="small"),
@@ -374,35 +433,145 @@ def render_dashboard():
     )
 
     # --- Detect and Save Edits ---
-    # When you change a Status cell, Streamlit tracks the change in
-    # session_state["backlog_editor"]["edited_rows"]. The format is:
-    #   { "0": {"Status": "Reviewed"}, "3": {"Status": "Used"} }
-    # where the key is the zero-based index in the FILTERED DataFrame.
+    # Compare the edited table with what was shown, row by row, and save each
+    # changed Status against its entry ID (not its row position).
     if st.button("Save Changes", type="primary"):
-        editor_state = st.session_state.get("backlog_editor", {})
-        edited_rows = editor_state.get("edited_rows", {})
+        changes_by_status = {}
+        for (_, before), (_, after) in zip(filtered_df.iterrows(), edited_df.iterrows()):
+            if str(before["Status"]) != str(after["Status"]):
+                changes_by_status.setdefault(after["Status"], []).append(before["ID"])
 
-        if not edited_rows:
+        if not changes_by_status:
             st.info("No changes to save.")
         else:
             save_count = 0
-            for row_index_str, changes in edited_rows.items():
-                row_index = int(row_index_str)
-                if "Status" in changes:
-                    # Get the actual entry ID from the filtered DataFrame
-                    entry_id = int(filtered_df.iloc[row_index]["ID"])
-                    new_status = changes["Status"]
-                    # Sheet row = entry ID + 1 (row 1 is the header)
-                    sheet_row = entry_id + 1
-                    update_backlog_status(spreadsheet, sheet_row, new_status)
-                    save_count += 1
+            for new_status, entry_ids in changes_by_status.items():
+                batch_update_backlog_statuses(spreadsheet, entry_ids, new_status)
+                save_count += len(entry_ids)
 
             st.success(f"Updated {save_count} entry(ies)!")
+            st.cache_data.clear()
+            st.session_state.pop(editor_key, None)
+            st.rerun()
+
+
+def _current_draft_entry_ids():
+    """Entry IDs in the draft in progress, from this session or Draft_Meta."""
+    ids = list(st.session_state.get(SK_DRAFT_ENTRY_IDS) or [])
+    if not ids:
+        ids = list(read_draft_meta(spreadsheet).get("entry_ids") or [])
+    return ids
+
+
+def _render_stranded_queued(df):
+    """
+    Offers to put Queued entries back to New when no draft is using them.
+
+    Entries flip to Queued when a draft is generated. Before this fix,
+    clearing or regenerating a draft left them Queued forever, hidden from
+    clustering. Clearing and regenerating now release them automatically;
+    this button cleans up the ones stranded earlier.
+    """
+    queued = df[df["Status"] == "Queued"]
+    if queued.empty:
+        return
+    in_draft = {str(i) for i in _current_draft_entry_ids()}
+    stranded = [str(i) for i in queued["ID"].tolist() if str(i) not in in_draft]
+    if not stranded:
+        return
+    with st.expander(f"{len(stranded)} Queued entries aren't in any draft"):
+        st.write(
+            "These are marked Queued but aren't part of the current draft, "
+            "so clustering skips them. Releasing sets them back to New. "
+            f"IDs: {', '.join(stranded)}"
+        )
+        if st.button("Release to New", key="release_stranded_queued"):
+            released = release_stranded_queued(spreadsheet, keep_ids=in_draft)
+            st.success(f"Released {len(released)} entries back to New.")
             st.cache_data.clear()
             st.rerun()
 
 
 # --- Page: Cluster & Draft (helper functions) ---
+
+def _set_entry_boxes(cluster_key, entry_keys):
+    """on_change for a cluster checkbox: copy its value to its article boxes."""
+    value = bool(st.session_state.get(cluster_key))
+    for key in entry_keys:
+        st.session_state[key] = value
+
+
+def _draft_widget_key(index):
+    """Widget key for one draft text box, tied to the current draft version."""
+    return f"draft_section_{st.session_state.get(SK_DRAFT_VERSION, 0)}_{index}"
+
+
+def _set_draft_sections(sections):
+    """
+    Replaces the whole draft (new draft, resumed draft, affiliate insert).
+
+    Bumping the version gives every text box a new key, so the boxes show the
+    new text. Before this, a regenerated draft kept showing the old, edited
+    text because a keyed text_area ignores a new value= once it exists.
+    """
+    st.session_state[SK_DRAFT_VERSION] = st.session_state.get(SK_DRAFT_VERSION, 0) + 1
+    st.session_state[SK_DRAFT_SECTIONS] = [
+        {"section": s["section"], "content": s["content"]} for s in sections
+    ]
+
+
+def _current_sections():
+    """The draft as currently shown, including edits not yet autosaved."""
+    return [
+        {
+            "section": s["section"],
+            "content": st.session_state.get(_draft_widget_key(i), s["content"]),
+        }
+        for i, s in enumerate(st.session_state.get(SK_DRAFT_SECTIONS) or [])
+    ]
+
+
+def _draft_meta_from_session():
+    return {
+        "entry_ids": list(st.session_state.get(SK_DRAFT_ENTRY_IDS) or []),
+        "section_entry_map": dict(st.session_state.get(SK_SECTION_ENTRY_MAP) or {}),
+        "affiliate_titles": list(st.session_state.get(SK_AFFILIATE_BOOK_TITLES) or []),
+        "clusters": list(st.session_state.get(SK_DRAFT_CLUSTERS) or []),
+    }
+
+
+def _persist_draft(sections):
+    """Saves the draft text and its entry list, so it can be resumed anywhere."""
+    save_draft(spreadsheet, sections)
+    save_draft_meta(spreadsheet, _draft_meta_from_session())
+
+
+def _restore_draft_from_sheet(backlog_data):
+    """
+    Loads a saved draft, with the entries it was built from.
+
+    Before Draft_Meta existed only the text came back, so a draft resumed on
+    another device (or after a reload) published with no entries attached:
+    nothing was marked Used and they stayed Queued forever.
+    """
+    existing_draft = read_draft(spreadsheet)
+    if not existing_draft:
+        return
+    _set_draft_sections([
+        {"section": row["Section"], "content": row["Content"]}
+        for row in existing_draft
+    ])
+    meta = read_draft_meta(spreadsheet)
+    entry_ids = list(meta.get("entry_ids") or [])
+    st.session_state[SK_DRAFT_ENTRY_IDS] = entry_ids
+    st.session_state[SK_SECTION_ENTRY_MAP] = dict(meta.get("section_entry_map") or {})
+    st.session_state[SK_AFFILIATE_BOOK_TITLES] = list(meta.get("affiliate_titles") or [])
+    st.session_state[SK_DRAFT_CLUSTERS] = list(meta.get("clusters") or [])
+    wanted = {str(i) for i in entry_ids}
+    st.session_state[SK_DRAFT_ENTRIES_LOOKUP] = {
+        e["ID"]: e for e in backlog_data if str(e.get("ID")) in wanted
+    }
+
 
 def _render_clustering_step(backlog_data):
     """Steps 1-2: Run Gemini clustering and display cluster checkboxes."""
@@ -437,8 +606,19 @@ def _render_clustering_step(backlog_data):
                         )
                     st.error(msg)
                 else:
+                    from gemini import reconcile_clusters
+
+                    clusters, missing = reconcile_clusters(
+                        clusters, entries_for_clustering
+                    )
+                    # New run number = fresh checkbox keys, so nothing stays
+                    # ticked from the previous clustering run.
+                    st.session_state[SK_CLUSTER_RUN] = (
+                        st.session_state.get(SK_CLUSTER_RUN, 0) + 1
+                    )
                     st.session_state[SK_CLUSTERS] = clusters
                     st.session_state[SK_CLUSTER_ENTRIES] = entries_for_clustering
+                    st.session_state[SK_CLUSTER_MISSING] = missing
 
     # --- Display Clusters (if they exist in session state) ---
     if SK_CLUSTERS in st.session_state:
@@ -453,14 +633,31 @@ def _render_clustering_step(backlog_data):
             "Check the clusters you want to include. "
             "Expand each cluster to select or deselect individual articles."
         )
+        missing = st.session_state.get(SK_CLUSTER_MISSING) or []
+        if missing:
+            st.warning(
+                f"Gemini left {len(missing)} entries out of every theme. "
+                "They're in the Unclustered group at the bottom so they "
+                "don't get lost."
+            )
 
+        run = st.session_state.get(SK_CLUSTER_RUN, 0)
         selected_clusters = []
 
         for i, cluster in enumerate(clusters):
-            cluster_checked = st.checkbox(
+            entry_keys = [
+                f"entry_checkbox_{run}_{i}_{entry_id}"
+                for entry_id in cluster["entry_ids"]
+            ]
+            # Ticking a cluster ticks (or unticks) all of its articles. The
+            # old code passed value=cluster_checked to the article boxes,
+            # which Streamlit ignores once a box exists, so ticking a
+            # cluster after opening it selected nothing.
+            st.checkbox(
                 f"**{cluster['cluster_name']}** — {cluster['description']}",
-                value=False,
-                key=f"cluster_checkbox_{i}",
+                key=f"cluster_checkbox_{run}_{i}",
+                on_change=_set_entry_boxes,
+                args=(f"cluster_checkbox_{run}_{i}", entry_keys),
             )
 
             entry_count = len(cluster["entry_ids"])
@@ -473,8 +670,7 @@ def _render_clustering_step(backlog_data):
                     if entry:
                         entry_checked = st.checkbox(
                             f"[{entry.get('URL', '#')}]  ({entry.get('Category', 'N/A')})",
-                            value=cluster_checked,
-                            key=f"entry_checkbox_{i}_{entry_id}",
+                            key=f"entry_checkbox_{run}_{i}_{entry_id}",
                         )
                         reflection = entry.get("Reflection", "No reflection")
                         st.caption(f"  {reflection}")
@@ -552,24 +748,47 @@ def _render_draft_generation_step(entries_lookup):
                         "content": default_footer,
                     })
 
-                st.session_state[SK_DRAFT_SECTIONS] = draft_sections
-                st.success("Draft generated! Edit it below.")
+                all_entry_ids = []
+                for cluster in selected_clusters:
+                    for eid in cluster["entry_ids"]:
+                        if eid not in all_entry_ids:
+                            all_entry_ids.append(eid)
 
-                section_entry_map = {
+                # Entries from the draft this one replaces go back to New
+                # (they used to stay Queued forever).
+                previous_ids = _current_draft_entry_ids()
+                new_keys = {str(e) for e in all_entry_ids}
+                released = release_entries(
+                    spreadsheet,
+                    [e for e in previous_ids if str(e) not in new_keys],
+                )
+
+                _set_draft_sections(draft_sections)
+                st.session_state[SK_SECTION_ENTRY_MAP] = {
                     c["cluster_name"]: c["entry_ids"]
                     for c in selected_clusters
                 }
-                st.session_state[SK_SECTION_ENTRY_MAP] = section_entry_map
                 st.session_state[SK_DRAFT_ENTRIES_LOOKUP] = entries_lookup
-
-                all_entry_ids = []
-                for cluster in selected_clusters:
-                    all_entry_ids.extend(cluster["entry_ids"])
                 st.session_state[SK_DRAFT_ENTRY_IDS] = all_entry_ids
+                st.session_state[SK_DRAFT_CLUSTERS] = selected_clusters
+                # A new draft has no affiliate section yet.
+                st.session_state.pop(SK_AFFILIATE_BOOK_TITLES, None)
+                st.session_state.pop(SK_AFFILIATE_SUGGESTIONS, None)
+
                 batch_update_backlog_statuses(
                     spreadsheet, all_entry_ids, "Queued"
                 )
+                # Save right away, so the draft and its entry list survive a
+                # reload even if nothing is edited.
+                _persist_draft(draft_sections)
                 st.cache_data.clear()
+                msg = "Draft generated! Edit it below."
+                if released:
+                    msg += (
+                        f" {len(released)} entries from the previous draft "
+                        "went back to New."
+                    )
+                st.success(msg)
 
 
 def _autosave_draft():
@@ -579,18 +798,9 @@ def _autosave_draft():
     before the rerun, so session_state already holds the new text. A failure
     here only toasts a warning; it never blocks editing.
     """
-    sections = st.session_state.get(SK_DRAFT_SECTIONS)
-    if not sections:
+    if not st.session_state.get(SK_DRAFT_SECTIONS):
         return
-    current = [
-        {
-            "section": s["section"],
-            "content": st.session_state.get(
-                f"draft_section_{s['section']}", s["content"]
-            ),
-        }
-        for s in sections
-    ]
+    current = _current_sections()
     try:
         save_draft(spreadsheet, current)
         st.session_state[SK_DRAFT_SECTIONS] = current
@@ -620,11 +830,14 @@ def _render_draft_editor():
 
     for i, section in enumerate(draft_sections):
         st.markdown(f"### {section['section']}")
+        # Keyed by draft version and position (not section name), so two
+        # sections with the same name can't collide, and a replaced draft
+        # gets fresh boxes showing its own text.
         edited_content = st.text_area(
             label=f"Edit: {section['section']}",
             value=section["content"],
             height=200,
-            key=f"draft_section_{section['section']}",
+            key=_draft_widget_key(i),
             label_visibility="collapsed",
             on_change=_autosave_draft,
         )
@@ -662,7 +875,12 @@ def _render_affiliate_step():
         "and books that haven't been used recently get a boost."
     )
 
-    selected_clusters_for_aff = st.session_state.get(SK_SELECTED_CLUSTERS, [])
+    # The clusters this draft was built from (saved with the draft, so this
+    # works on a resumed draft too), falling back to the current selection.
+    selected_clusters_for_aff = (
+        st.session_state.get(SK_DRAFT_CLUSTERS)
+        or st.session_state.get(SK_SELECTED_CLUSTERS, [])
+    )
 
     if st.button("Suggest Affiliate Books", key="suggest_affiliate_btn"):
         aff_books = load_book_ledger(spreadsheet, spreadsheet.id)
@@ -694,7 +912,8 @@ def _render_affiliate_step():
                 # Apply recency weighting in Python
                 book_meta = {b["Title"]: b for b in aff_books}
                 from datetime import datetime, timedelta
-                now = datetime.now()
+                from sheets import local_now
+                now = local_now().replace(tzinfo=None)
                 recency_cutoff = now - timedelta(days=60)
 
                 for s in suggestions:
@@ -733,10 +952,16 @@ def _render_affiliate_step():
 
                 suggestions.sort(key=lambda x: x["final_score"], reverse=True)
                 st.session_state[SK_AFFILIATE_SUGGESTIONS] = suggestions
+                # Fresh checkbox keys so earlier picks don't carry over to
+                # whichever book now sits in that position.
+                st.session_state[SK_AFFILIATE_RUN] = (
+                    st.session_state.get(SK_AFFILIATE_RUN, 0) + 1
+                )
 
     # Display suggestions if they exist
     if SK_AFFILIATE_SUGGESTIONS in st.session_state:
         suggestions = st.session_state[SK_AFFILIATE_SUGGESTIONS]
+        aff_run = st.session_state.get(SK_AFFILIATE_RUN, 0)
         st.write(f"**{len(suggestions)} books** scored. Select 1\u20133 to include:")
 
         for idx, s in enumerate(suggestions):
@@ -749,8 +974,7 @@ def _render_affiliate_step():
             st.checkbox(
                 f"**{s['title']}**{store_badge} \u2014 "
                 f"Score: {score_pct}%{recency_label}",
-                value=False,
-                key=f"affiliate_pick_{idx}",
+                key=f"affiliate_pick_{aff_run}_{idx}",
             )
 
             with st.expander(f"Details: {s['title']}", expanded=False):
@@ -766,7 +990,7 @@ def _render_affiliate_step():
         if st.button("Insert Affiliate Section", key="insert_affiliate_btn"):
             picked = []
             for idx, s in enumerate(suggestions):
-                if st.session_state.get(f"affiliate_pick_{idx}", False):
+                if st.session_state.get(f"affiliate_pick_{aff_run}_{idx}", False):
                     picked.append(s)
                 if len(picked) >= 3:
                     break
@@ -791,9 +1015,10 @@ def _render_affiliate_step():
 
                 affiliate_content = "\n".join(lines)
 
-                sections = st.session_state[SK_DRAFT_SECTIONS]
+                # Start from the text as shown, so edits made just before
+                # clicking Insert are kept.
                 sections = [
-                    s for s in sections
+                    s for s in _current_sections()
                     if s["section"] != SECTION_AFFILIATE
                 ]
                 footer_idx = next(
@@ -810,8 +1035,12 @@ def _render_affiliate_step():
                 else:
                     sections.append(new_section)
 
-                st.session_state[SK_DRAFT_SECTIONS] = sections
+                _set_draft_sections(sections)
                 st.session_state[SK_AFFILIATE_BOOK_TITLES] = affiliate_titles
+                try:
+                    _persist_draft(sections)
+                except Exception as e:  # noqa: BLE001
+                    st.warning(f"Inserted, but saving the draft failed: {e}")
                 st.success(
                     f"Inserted {len(picked)} book(s) as 'Affiliate Picks' section!"
                 )
@@ -824,7 +1053,7 @@ def _render_draft_actions(edited_sections):
 
     with btn_col1:
         if st.button("Save Draft", type="primary"):
-            save_draft(spreadsheet, edited_sections)
+            _persist_draft(edited_sections)
             st.session_state[SK_DRAFT_SECTIONS] = edited_sections
             st.success("Draft saved to Google Sheets!")
 
@@ -836,10 +1065,17 @@ def _render_draft_actions(edited_sections):
 
     with btn_col3:
         if st.button("Clear Draft"):
+            # Put this draft's entries back to New so they can be clustered
+            # again (they used to stay Queued forever).
+            released = release_entries(spreadsheet, _current_draft_entry_ids())
             clear_draft(spreadsheet)
             for key in DRAFT_SESSION_KEYS:
                 st.session_state.pop(key, None)
-            st.info("Draft cleared. You can start fresh!")
+            st.cache_data.clear()
+            st.toast(
+                f"Draft cleared. {len(released)} entries went back to New."
+                if released else "Draft cleared. You can start fresh!"
+            )
             st.rerun()
 
     with btn_col4:
@@ -893,6 +1129,7 @@ def _render_draft_actions(edited_sections):
                 full_text = "\n\n".join(s["content"] for s in edited_sections)
                 source_for_xp = intro_section or full_text
 
+                publish_warnings = []
                 episode_id = publish_episode(
                     spreadsheet,
                     edited_sections,
@@ -903,6 +1140,7 @@ def _render_draft_actions(edited_sections):
                     episode_title=episode_title,
                     section_entry_map=st.session_state.get(SK_SECTION_ENTRY_MAP, {}),
                     corpus_github=get_corpus_github_config(),
+                    warnings=publish_warnings,
                 )
                 for key in DRAFT_SESSION_KEYS:
                     st.session_state.pop(key, None)
@@ -911,6 +1149,7 @@ def _render_draft_actions(edited_sections):
                 st.session_state[SK_JUST_PUBLISHED] = {
                     "episode_id": episode_id,
                     "source_content": source_for_xp,
+                    "warnings": publish_warnings,
                 }
                 st.cache_data.clear()
                 st.rerun()
@@ -949,6 +1188,8 @@ def render_cluster_and_draft():
             f"Published episode #{just_pub['episode_id']}! "
             "Entries marked as Used."
         )
+        for warning in just_pub.get("warnings") or []:
+            st.error(warning)
         with st.container(border=True):
             st.markdown(
                 "**Cross-post this episode to LinkedIn and Threads?** "
@@ -994,12 +1235,7 @@ def render_cluster_and_draft():
     # Check for an existing saved draft if we don't have one in session state.
     # This enables cross-device persistence: start on PC, finish on phone.
     if SK_DRAFT_SECTIONS not in st.session_state:
-        existing_draft = read_draft(spreadsheet)
-        if existing_draft:
-            st.session_state[SK_DRAFT_SECTIONS] = [
-                {"section": row["Section"], "content": row["Content"]}
-                for row in existing_draft
-            ]
+        _restore_draft_from_sheet(backlog_data)
 
     if SK_DRAFT_SECTIONS in st.session_state:
         edited_sections = _render_draft_editor()
@@ -1159,34 +1395,53 @@ def _render_book_ledger():
                     st.info("No book changes to save.")
                 else:
                     save_count = 0
+                    missing = []
                     for row_index_str, changes in edited_rows.items():
-                        row_index = int(row_index_str)
-                        # Sheet row = DataFrame index + 2 (row 1 = headers)
-                        sheet_row = row_index + 2
+                        original = books[int(row_index_str)]
+                        # Find the book's current row by its link (or title),
+                        # not by its position when the page loaded.
+                        sheet_row = find_book_row(
+                            spreadsheet, original.get("Title", ""),
+                            original.get("Link", ""),
+                        )
+                        if sheet_row is None:
+                            missing.append(original.get("Title", "?"))
+                            continue
                         update_book_ledger_entry(spreadsheet, sheet_row, changes)
                         save_count += 1
+                    if missing:
+                        st.warning(
+                            "Couldn't find these in the sheet any more, so "
+                            f"they weren't changed: {', '.join(missing)}"
+                        )
                     st.success(f"Updated {save_count} book(s)!")
                     st.cache_data.clear()
                     st.rerun()
 
         with book_col2:
-            # Delete selected book
-            book_titles_for_delete = ["(select a book)"] + [
-                b.get("Title", f"Row {i}") for i, b in enumerate(books)
-            ]
+            # Delete selected book. Options are positions in `books`, so two
+            # books with the same title can't be confused, and the row is
+            # looked up fresh before deleting.
             delete_selection = st.selectbox(
                 "Delete a book",
-                options=book_titles_for_delete,
+                options=[None] + list(range(len(books))),
+                format_func=lambda i: "(select a book)" if i is None else (
+                    books[i].get("Title") or f"Row {i + 2}"
+                ),
                 key="delete_book_select",
                 label_visibility="collapsed",
             )
             if st.button("Delete Selected Book", key="delete_book_btn"):
-                if delete_selection != "(select a book)":
-                    # Find the index of this book
-                    idx = book_titles_for_delete.index(delete_selection) - 1
-                    sheet_row = idx + 2  # +2 for header
-                    delete_book_ledger_entry(spreadsheet, sheet_row)
-                    st.success(f"Deleted '{delete_selection}'")
+                if delete_selection is not None:
+                    book = books[delete_selection]
+                    sheet_row = find_book_row(
+                        spreadsheet, book.get("Title", ""), book.get("Link", ""),
+                    )
+                    if sheet_row is None:
+                        st.warning("That book isn't in the sheet any more.")
+                    else:
+                        delete_book_ledger_entry(spreadsheet, sheet_row)
+                        st.success(f"Deleted '{book.get('Title', '')}'")
                     st.cache_data.clear()
                     st.rerun()
     else:
@@ -1364,7 +1619,15 @@ def render_cross_post():
             eid = ep.get("Episode_ID")
             if eid in (None, ""):
                 continue
-            ep_options[int(eid)] = f"#{eid} — {str(ep.get('Title', ''))[:70]}"
+            try:
+                eid_int = int(eid)
+            except (TypeError, ValueError):
+                continue
+            # Episodes come newest first. If an ID was ever used twice, keep
+            # the newest one rather than letting the older row overwrite it.
+            ep_options.setdefault(
+                eid_int, f"#{eid} — {str(ep.get('Title', ''))[:70]}"
+            )
     except Exception as e:
         st.caption(f"Could not load episodes for the picker: {e}")
 
@@ -1420,14 +1683,10 @@ def render_cross_post():
     ch_col, mode_col = st.columns([1, 2])
     with ch_col:
         st.markdown("**Post to**")
-        post_linkedin = st.checkbox(
-            "LinkedIn", value=st.session_state.get(SK_XP_POST_LINKEDIN, True),
-            key=SK_XP_POST_LINKEDIN,
-        )
-        post_threads = st.checkbox(
-            "Threads", value=st.session_state.get(SK_XP_POST_THREADS, True),
-            key=SK_XP_POST_THREADS,
-        )
+        st.session_state.setdefault(SK_XP_POST_LINKEDIN, True)
+        st.session_state.setdefault(SK_XP_POST_THREADS, True)
+        post_linkedin = st.checkbox("LinkedIn", key=SK_XP_POST_LINKEDIN)
+        post_threads = st.checkbox("Threads", key=SK_XP_POST_THREADS)
     with mode_col:
         write_mode = st.radio(
             "Post content",
@@ -1575,11 +1834,32 @@ def render_cross_post():
                     "Edit the post until the counter goes green."
                 )
 
+        # After a real post, the same text can't go to the same channel
+        # again by accident (a second click, or a click after a rerun).
+        # A channel that failed can still be retried on its own.
+        posted_before = st.session_state.get(SK_XP_POSTED_FINGERPRINT) or {}
+        repeats = []
+        if not dry_run:
+            if (post_linkedin and li_edited.strip()
+                    and posted_before.get(CHANNEL_LINKEDIN) == li_edited.strip()):
+                repeats.append("LinkedIn")
+            if (post_threads and th_edited.strip()
+                    and posted_before.get(CHANNEL_THREADS) == th_edited.strip()):
+                repeats.append("Threads")
+        already_posted = bool(repeats)
+        if already_posted:
+            st.info(
+                f"{' and '.join(repeats)} already has this exact post. Untick "
+                "it to post only to the other channel, change the text, or "
+                "press Reset to allow it again."
+            )
+
         post_disabled = (
             gate_blocked
             or not threads_ok
             or not (post_linkedin or post_threads)
             or not (li_edited.strip() or th_edited.strip())
+            or already_posted
         )
 
         post_col, reset_col = st.columns([2, 1])
@@ -1588,7 +1868,7 @@ def render_cross_post():
             if st.button(
                 mode_label, type="primary", key="xp_post_now_btn",
                 disabled=post_disabled,
-            ):
+            ) and not already_posted:
                 from cross_post import post_now
                 episode_id = str(st.session_state.get(SK_XP_EPISODE_ID, ""))
                 with st.spinner("Posting..."):
@@ -1602,6 +1882,16 @@ def render_cross_post():
                         dry_run=dry_run,
                     )
                 st.session_state[SK_XP_LAST_RESULT] = result
+                if not dry_run:
+                    sent = {
+                        CHANNEL_LINKEDIN: li_edited.strip(),
+                        CHANNEL_THREADS: th_edited.strip(),
+                    }
+                    posted_now = dict(posted_before)
+                    for channel, outcome in result["channels"].items():
+                        if outcome["status"] == "posted":
+                            posted_now[channel] = sent.get(channel, "")
+                    st.session_state[SK_XP_POSTED_FINGERPRINT] = posted_now
 
                 # Backfill the corpus file's substack_url now that we have
                 # it — triggered by receiving the URL, not by post success.
