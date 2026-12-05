@@ -63,6 +63,19 @@ from draft_format import (
 # Navigation intent key — set by buttons to navigate on the next render
 _SK_NAVIGATE_TO = "_navigate_to"
 
+# Add Content boxes. Streamlit drops a widget's value when you switch pages,
+# so these are copied back into session state on every run (see below) and a
+# half-written reflection survives a trip to another page.
+_SK_INGEST_URL = "ingest_url"
+_SK_INGEST_REFLECTION = "ingest_reflection"
+_SK_INGEST_CATEGORY = "ingest_category"
+_SK_INGEST_RESEARCH = "ingest_needs_research"
+_SK_INGEST_MIC_RUN = "ingest_mic_run"
+_SK_INGEST_FLASH = "ingest_flash"
+_INGEST_PERSISTED_KEYS = (
+    _SK_INGEST_URL, _SK_INGEST_REFLECTION, _SK_INGEST_CATEGORY, _SK_INGEST_RESEARCH,
+)
+
 # Starter books loaded from an optional JSON file (gitignored — personal data).
 # See starter_books.json.template for the expected format.
 _STARTER_BOOKS_PATH = os.path.join(os.path.dirname(__file__), "starter_books.json")
@@ -158,6 +171,10 @@ def ensure_tabs_cached(_spreadsheet, spreadsheet_id):
 client = get_gspread_client()
 
 # --- Navigation Intent ---
+for _k in _INGEST_PERSISTED_KEYS:
+    if _k in st.session_state:
+        st.session_state[_k] = st.session_state[_k]
+
 # Buttons can't directly modify page_nav (the widget key), but they can set
 # _navigate_to. We check it here and apply it to page_nav before rendering the sidebar.
 if _SK_NAVIGATE_TO in st.session_state:
@@ -267,61 +284,111 @@ def render_ingest_form():
     cat_json = config.get("categories", "")
     categories = json.loads(cat_json) if cat_json else DEFAULT_CATEGORIES
 
-    # st.form() batches all the inputs together. Nothing happens until you
-    # click "Add to Backlog". Without a form, every keystroke would trigger
-    # a full page rerun (annoying and slow).
-    with st.form(key="ingest_form", clear_on_submit=True):
-        url_input = st.text_input(
-            "URL",
-            placeholder="https://example.com/interesting-article",
-            help="Optional — leave blank for reflection-only entries.",
+    # No st.form here: a form holds every input until it's submitted, so a
+    # recording couldn't land in the Reflection box for editing first. A
+    # text box only reruns the page when you click out of it, not per key.
+    flash = st.session_state.pop(_SK_INGEST_FLASH, None)
+    if flash:
+        getattr(st, flash[0])(flash[1])
+
+    st.text_input(
+        "URL",
+        key=_SK_INGEST_URL,
+        placeholder="https://example.com/interesting-article",
+        help="Optional. Leave blank for reflection-only entries.",
+    )
+    st.text_area(
+        "Reflection",
+        key=_SK_INGEST_REFLECTION,
+        placeholder="Why is this interesting? Key takeaways, your thoughts...",
+        height=150,
+    )
+    # The mic sits right under the box. Each recording is typed out and
+    # added to the end of what's already in the box, then the recorder
+    # resets for the next one.
+    st.audio_input(
+        "Or say it: record, and the words are added to the box above",
+        key=f"ingest_mic_{st.session_state.get(_SK_INGEST_MIC_RUN, 0)}",
+        on_change=_transcribe_into_reflection,
+    )
+    if st.session_state.get(_SK_INGEST_CATEGORY) not in categories:
+        st.session_state.pop(_SK_INGEST_CATEGORY, None)
+    st.selectbox("Category", options=categories, key=_SK_INGEST_CATEGORY)
+    st.checkbox(
+        "I need to research this",
+        key=_SK_INGEST_RESEARCH,
+        help="Flags this entry for the research agent. Independent of "
+        "whether a URL is present.",
+    )
+    st.button("Add to Backlog", type="primary", on_click=_submit_ingest)
+
+
+def _transcribe_into_reflection():
+    """on_change for the mic: transcribe, append to the Reflection box."""
+    run = st.session_state.get(_SK_INGEST_MIC_RUN, 0)
+    audio = st.session_state.get(f"ingest_mic_{run}")
+    if audio is None:
+        return  # recording cleared
+    from gemini import transcribe_audio
+    text, error = transcribe_audio(audio.getvalue(), audio.type or "audio/wav")
+    if text:
+        current = (st.session_state.get(_SK_INGEST_REFLECTION) or "").rstrip()
+        st.session_state[_SK_INGEST_REFLECTION] = (
+            f"{current}\n\n{text}" if current else text
+        )
+        # A fresh recorder for the next clip.
+        st.session_state[_SK_INGEST_MIC_RUN] = run + 1
+    elif error:
+        st.session_state[_SK_INGEST_FLASH] = (
+            "error", f"Couldn't type out the recording: {error}"
+        )
+    elif text is None:
+        st.session_state[_SK_INGEST_FLASH] = (
+            "error", "Gemini isn't set up (no API key), so recordings can't be typed out."
+        )
+    else:
+        st.session_state[_SK_INGEST_FLASH] = (
+            "warning", "Gemini didn't hear any words in that recording."
         )
 
-        reflection_input = st.text_area(
-            "Reflection",
-            placeholder="Why is this interesting? Key takeaways, your thoughts...",
-            height=150,
+
+def _submit_ingest():
+    """on_click for Add to Backlog. Runs before the page redraws, so it can
+    clear the boxes after a successful save."""
+    url_clean = (st.session_state.get(_SK_INGEST_URL) or "").strip()
+    reflection_clean = (st.session_state.get(_SK_INGEST_REFLECTION) or "").strip()
+
+    # Must provide at least a URL or a reflection
+    if not url_clean and not reflection_clean:
+        st.session_state[_SK_INGEST_FLASH] = (
+            "error", "Please enter a URL, a reflection, or both."
         )
-
-        category_input = st.selectbox("Category", options=categories)
-
-        needs_research_input = st.checkbox(
-            "I need to research this",
-            help="Flags this entry for the research agent. Independent of "
-            "whether a URL is present.",
+        return
+    if url_clean and not url_clean.startswith(("http://", "https://")):
+        st.session_state[_SK_INGEST_FLASH] = (
+            "error", "URL must start with http:// or https://"
         )
+        return
 
-        submitted = st.form_submit_button("Add to Backlog", type="primary")
-
-    if submitted:
-        url_clean = url_input.strip() if url_input else ""
-        reflection_clean = reflection_input.strip() if reflection_input else ""
-
-        # Must provide at least a URL or a reflection
-        if not url_clean and not reflection_clean:
-            st.error("Please enter a URL, a reflection, or both.")
-            return
-
-        # If a URL is provided, validate it starts with http/https
-        if url_clean and not url_clean.startswith(("http://", "https://")):
-            st.error("URL must start with http:// or https://")
-            return
-
+    success, message = add_to_backlog(
+        spreadsheet, url_clean, reflection_clean,
+        st.session_state.get(_SK_INGEST_CATEGORY),
+        needs_research=bool(st.session_state.get(_SK_INGEST_RESEARCH)),
+    )
+    if success:
         if url_clean and not reflection_clean:
-            st.info("Tip: Adding a reflection helps you remember why you saved this!")
-
-        # Save to Google Sheets
-        success, message = add_to_backlog(
-            spreadsheet, url_clean, reflection_clean, category_input,
-            needs_research=needs_research_input,
+            message += " Tip: adding a reflection helps you remember why you saved this!"
+        st.session_state[_SK_INGEST_FLASH] = ("success", message)
+        st.session_state[_SK_INGEST_URL] = ""
+        st.session_state[_SK_INGEST_REFLECTION] = ""
+        st.session_state[_SK_INGEST_RESEARCH] = False
+        st.session_state[_SK_INGEST_MIC_RUN] = (
+            st.session_state.get(_SK_INGEST_MIC_RUN, 0) + 1
         )
-
-        if success:
-            st.success(message)
-            # Clear the cache so the dashboard shows the new entry immediately
-            st.cache_data.clear()
-        else:
-            st.warning(message)
+        # Clear the cache so the dashboard shows the new entry immediately
+        st.cache_data.clear()
+    else:
+        st.session_state[_SK_INGEST_FLASH] = ("warning", message)
 
 
 # --- Page: Dashboard ---

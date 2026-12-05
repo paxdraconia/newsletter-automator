@@ -68,6 +68,48 @@ def get_gemini_client():
     return genai.Client(api_key=api_key)
 
 
+# Gemini takes audio inline up to about 20 MB per request. The recorder
+# saves 16 kHz WAV, about 2 MB a minute, so this is roughly nine minutes.
+AUDIO_INLINE_LIMIT = 18 * 1024 * 1024
+
+
+def transcribe_audio(audio_bytes, mime_type="audio/wav"):
+    """
+    Types out what was said in a voice recording, for the reflection box.
+
+    Gemini is asked for the words as spoken and nothing else: no summary,
+    no tidying into prose, no added text. Alyn edits the transcript himself.
+
+    Returns (text, error). (None, None) if no API key is configured.
+    """
+    if not audio_bytes:
+        return None, "The recording was empty."
+    if len(audio_bytes) > AUDIO_INLINE_LIMIT:
+        return None, "That recording is too long to send in one go. Try a shorter one."
+    client = get_gemini_client()
+    if not client:
+        return None, None
+    from google.genai import types
+
+    prompt = (
+        "Transcribe this voice note word for word, in the speaker's own words. "
+        "Return only the transcript. Do not summarize, rephrase, add a title, "
+        "or add anything that wasn't said. Add normal punctuation and "
+        "paragraph breaks where the speaker pauses between thoughts. Leave out "
+        "filler sounds like um and uh. If nothing intelligible was said, "
+        "return an empty string."
+    )
+    try:
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=[prompt, types.Part.from_bytes(data=audio_bytes, mime_type=mime_type)],
+        )
+        return (response.text or "").strip(), None
+    except Exception as e:
+        logger.error("Gemini API error (transcribe): %s", e)
+        return None, str(e)
+
+
 # How much page text to send Gemini per link. Enough for the gist of an
 # article or a podcast's show notes, small enough to keep one call cheap.
 PAGE_TEXT_LIMIT = 6000

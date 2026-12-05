@@ -125,3 +125,50 @@ def test_reminders_skip_entries_without_links(monkeypatch):
 def test_no_draft_writing_function_is_left():
     assert not hasattr(gemini, "generate_draft")
     assert not hasattr(gemini, "generate_linkedin_preview")
+
+
+# ---------- transcribe_audio ----------
+
+def test_transcribe_empty_recording(monkeypatch):
+    text, err = gemini.transcribe_audio(b"")
+    assert text is None and "empty" in err
+
+
+def test_transcribe_too_long(monkeypatch):
+    big = b"x" * (gemini.AUDIO_INLINE_LIMIT + 1)
+    text, err = gemini.transcribe_audio(big)
+    assert text is None and "too long" in err
+
+
+def test_transcribe_without_api_key(monkeypatch):
+    monkeypatch.setattr(gemini, "get_gemini_client", lambda: None)
+    assert gemini.transcribe_audio(b"RIFF") == (None, None)
+
+
+def test_transcribe_returns_trimmed_text(monkeypatch):
+    calls = {}
+
+    class FakeModels:
+        def generate_content(self, model, contents):
+            calls["contents"] = contents
+            return type("R", (), {"text": "  Hello there.  \n"})()
+
+    class FakeClient:
+        models = FakeModels()
+
+    monkeypatch.setattr(gemini, "get_gemini_client", lambda: FakeClient())
+    text, err = gemini.transcribe_audio(b"RIFF", "audio/wav")
+    assert (text, err) == ("Hello there.", None)
+    assert "word for word" in calls["contents"][0]
+
+
+def test_transcribe_reports_api_error(monkeypatch):
+    class FakeModels:
+        def generate_content(self, model, contents):
+            raise RuntimeError("quota exceeded")
+
+    class FakeClient:
+        models = FakeModels()
+
+    monkeypatch.setattr(gemini, "get_gemini_client", lambda: FakeClient())
+    assert gemini.transcribe_audio(b"RIFF") == (None, "quota exceeded")

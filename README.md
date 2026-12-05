@@ -7,6 +7,7 @@ A Streamlit app for managing newsletter content using Google Sheets as a databas
 - **AI-powered topic clustering** — Gemini groups your saved links into thematic clusters
 - **Drafts built from your reflections** — Each link becomes a quoted title link with your reflection under it, in the Nerd Out issue format. No AI-written commentary, intro or closing
 - **Reminders, not rewrites** — Gemini writes a one or two sentence summary and key points for each link, shown in a collapsed panel under your writing
+- **Say your reflection** — A record button sits right under the Reflection box on Add Content. Gemini types out what you said and adds it to whatever is already in the box, for you to edit before saving
 - **Affiliate book recommendations** — Gemini scores your book catalog for relevance, with recency weighting
 - **Cross-device persistence** — Start a draft on your PC, finish on your phone (Google Sheets as backend)
 - **Multi-publication support** — Manage multiple newsletters from one app
