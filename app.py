@@ -57,7 +57,8 @@ from constants import (
     DRAFT_SESSION_KEYS,
 )
 from draft_format import (
-    build_draft, fallback_title, format_affiliate, join_sections,
+    build_draft, entry_label, entry_link, fallback_title, format_affiliate,
+    join_sections, md_escape, summary_hook,
 )
 
 # Navigation intent key — set by buttons to navigate on the next render
@@ -454,13 +455,25 @@ def render_dashboard():
     editor_key = "backlog_editor_" + str(abs(hash(
         (tuple(sorted(map(str, status_filter))), tuple(sorted(map(str, category_filter))))
     )))
+    # Summary sits next to Category, so ideas with no URL or a short
+    # Reflection (book gap rows, for example) show their hook, not just
+    # their Category. It used to be the last column, off screen.
+    leading = ["ID", "Date", "Category", "Summary", "Status"]
+    column_order = [c for c in leading if c in filtered_df.columns] + [
+        c for c in filtered_df.columns if c not in leading
+    ]
     edited_df = st.data_editor(
         filtered_df,
         key=editor_key,
         width="stretch",
         hide_index=True,
+        column_order=column_order,
         disabled=[c for c in filtered_df.columns if c != "Status"],
         column_config={
+            "Summary": st.column_config.TextColumn(
+                "Summary", width="large",
+                help="What the idea is. Open a cell to read all of it.",
+            ),
             "URL": st.column_config.LinkColumn("URL"),
             "ID": st.column_config.NumberColumn("ID", width="small"),
             "Date": st.column_config.TextColumn("Date", width="medium"),
@@ -715,10 +728,17 @@ def _render_clustering_step(backlog_data):
                 for entry_id in cluster["entry_ids"]:
                     entry = entries_lookup.get(entry_id, {})
                     if entry:
+                        # Labelled by the Summary's opening sentence (the
+                        # idea's hook), else the site, else the ID. Before,
+                        # rows with no URL showed only their Category.
+                        category = md_escape(entry.get("Category") or "N/A")
                         entry_checked = st.checkbox(
-                            f"[{entry.get('URL', '#')}]  ({entry.get('Category', 'N/A')})",
+                            f"{md_escape(entry_label(entry))}  ({category})",
                             key=f"entry_checkbox_{run}_{i}_{entry_id}",
                         )
+                        link = entry_link(entry)
+                        if link:
+                            st.caption(link)
                         reflection = entry.get("Reflection", "No reflection")
                         st.caption(f"  {reflection}")
 
@@ -864,17 +884,26 @@ def _render_reminders(entry_ids, draft_entries):
     """Collapsed panel of per-link reminders under a section's box."""
     reminders = st.session_state.get(SK_DRAFT_REMINDERS) or {}
     titles = st.session_state.get(SK_DRAFT_TITLES) or {}
-    linked = [
-        eid for eid in entry_ids
-        if str((draft_entries.get(eid) or {}).get("URL", "") or "").strip()
-    ]
-    if not linked:
+    # Every entry with a link or a Summary. Entries with no link (book gap
+    # ideas, for example) used to be left out, so their hook never showed.
+    shown = []
+    for eid in entry_ids:
+        entry = draft_entries.get(eid) or {}
+        url = str(entry.get("URL", "") or "").strip()
+        if url or summary_hook(entry.get("Summary")) or reminders.get(str(eid)):
+            shown.append(eid)
+    if not shown:
         return
-    with st.expander(f"Reminders: what these {len(linked)} links were about"):
-        for eid in linked:
-            url = str(draft_entries[eid].get("URL", "")).strip()
-            title = titles.get(url) or fallback_title(url)
-            st.markdown(f"**[{title}]({url})**")
+    with st.expander(f"Reminders: what these {len(shown)} items were about"):
+        for eid in shown:
+            entry = draft_entries[eid]
+            url = str(entry.get("URL", "") or "").strip()
+            if url:
+                title = titles.get(url) or fallback_title(url)
+                st.markdown(f"**[{title}]({url})**")
+            else:
+                # No link to show, so no dead link: just the idea's hook.
+                st.markdown(f"**{md_escape(entry_label(entry))}**")
             note = reminders.get(str(eid))
             if not note:
                 st.caption("No reminder for this one.")
