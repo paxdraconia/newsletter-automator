@@ -909,7 +909,8 @@ def _render_reminders(entry_ids, draft_entries):
                 st.caption("No reminder for this one.")
                 continue
             if note.get("summary"):
-                st.write(note["summary"])
+                # A bare $ starts math in markdown ("$20 million ... $300,000").
+                st.write(str(note["summary"]).replace("$", "\\$"))
             for point in note.get("key_points") or []:
                 st.markdown(f"- {point}")
 
