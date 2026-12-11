@@ -27,6 +27,7 @@ labels for the editing boxes. Gemini's per-link summaries are reminders shown
 beside the draft, never part of it.
 """
 
+import re
 from urllib.parse import urlparse
 
 from constants import SECTION_INTRO, SECTION_CLOSING, SECTION_FOOTER
@@ -42,6 +43,73 @@ def fallback_title(url):
     """The site name when a page title couldn't be fetched."""
     host = urlparse(url).netloc
     return host[4:] if host.startswith("www.") else (host or url)
+
+
+# --- Labels for backlog ideas on the app's screens ---
+#
+# Backlog rows have no Title column. A row the research agent wrote (the
+# book gap rows, for example) often has no URL and a short or empty
+# Reflection, so the screens showed only its Category. Its hook is the
+# opening sentence of its Summary, so that is what the screens show.
+
+_MD_SPECIAL = re.compile(r"([\\`*_\[\]$~<>#|])")
+
+# A sentence ends at . ? or ! (plus any closing quote or bracket) followed
+# by a space. Ends that come too early ("R.S. Peters") are skipped.
+_SENTENCE_END = re.compile(r"[.?!][\"'\u201d\u2019)\]]*(?=\s)")
+_MIN_SENTENCE = 15
+
+
+def _cell(value):
+    """A sheet cell as stripped text; None and pandas' NaN become ""."""
+    if value is None or (isinstance(value, float) and value != value):
+        return ""
+    return str(value).strip()
+
+
+def md_escape(text):
+    """Text shown as itself in Streamlit markdown ($ would start math)."""
+    return _MD_SPECIAL.sub(r"\\\1", str(text))
+
+
+def summary_hook(summary, limit=140):
+    """
+    The opening of a row's Summary: its first line, cut to the first
+    sentence, and to `limit` characters at a word break. "" when empty.
+    """
+    text = _cell(summary)
+    if not text:
+        return ""
+    line = " ".join(text.splitlines()[0].split())
+    for match in _SENTENCE_END.finditer(line):
+        if match.end() >= _MIN_SENTENCE:
+            line = line[:match.end()]
+            break
+    if len(line) > limit:
+        line = line[:limit].rsplit(" ", 1)[0].rstrip(" ,;:") + "\u2026"
+    return line
+
+
+def entry_label(entry):
+    """
+    What an idea is called on screen: its Summary hook, else the linked
+    site's name, else its ID. Plain text (escape it for markdown).
+    """
+    hook = summary_hook(entry.get("Summary"))
+    if hook:
+        return hook
+    url = _cell(entry.get("URL"))
+    if url:
+        return fallback_title(url)
+    return f"Entry {entry.get('ID', '?')}"
+
+
+def entry_link(entry):
+    """A markdown link to the row's URL, or "" when it has none (no dead link)."""
+    url = _cell(entry.get("URL"))
+    if not url:
+        return ""
+    return f"[{md_escape(fallback_title(url))}](<{url}>)"
 
 
 def format_item(url, title, reflection):
