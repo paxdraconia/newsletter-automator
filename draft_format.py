@@ -93,7 +93,8 @@ def summary_hook(summary, limit=140):
 def entry_label(entry):
     """
     What an idea is called on screen: its Summary hook, else the linked
-    site's name, else its ID. Plain text (escape it for markdown).
+    site's name, else the opening of its Reflection, else its ID. Plain
+    text (escape it for markdown).
     """
     hook = summary_hook(entry.get("Summary"))
     if hook:
@@ -101,6 +102,9 @@ def entry_label(entry):
     url = _cell(entry.get("URL"))
     if url:
         return fallback_title(url)
+    hook = summary_hook(entry.get("Reflection"), limit=100)
+    if hook:
+        return hook
     return f"Entry {entry.get('ID', '?')}"
 
 

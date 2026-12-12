@@ -294,7 +294,7 @@ def test_reconcile_clusters_collects_skipped_entries():
     ]
     cleaned, missing = reconcile_clusters(clusters, entries)
     assert missing == [4]
-    assert [c["cluster_name"] for c in cleaned] == ["A", "A (2)", "Unclustered"]
+    assert [c["cluster_name"] for c in cleaned] == ["A", "A (2)", "Not paired yet"]
     assert [c["entry_ids"] for c in cleaned] == [[1, 2], [3], [4]]
 
 

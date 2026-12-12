@@ -56,6 +56,10 @@ from constants import (
     SK_DRAFT_TITLES,
     DRAFT_SESSION_KEYS,
 )
+from item_types import (
+    ITEM_TYPES, TYPE_ARTICLE, TYPE_LABELS, TYPE_RESEARCH,
+    describe_counts, infer_type, type_counts, with_types,
+)
 from draft_format import (
     build_draft, entry_label, entry_link, fallback_title, format_affiliate,
     join_sections, md_escape, summary_hook,
@@ -71,10 +75,12 @@ _SK_INGEST_URL = "ingest_url"
 _SK_INGEST_REFLECTION = "ingest_reflection"
 _SK_INGEST_CATEGORY = "ingest_category"
 _SK_INGEST_RESEARCH = "ingest_needs_research"
+_SK_INGEST_TYPE = "ingest_type"
 _SK_INGEST_MIC_RUN = "ingest_mic_run"
 _SK_INGEST_FLASH = "ingest_flash"
 _INGEST_PERSISTED_KEYS = (
     _SK_INGEST_URL, _SK_INGEST_REFLECTION, _SK_INGEST_CATEGORY, _SK_INGEST_RESEARCH,
+    _SK_INGEST_TYPE,
 )
 
 # Starter books loaded from an optional JSON file (gitignored — personal data).
@@ -91,6 +97,8 @@ from sheets import (
     open_spreadsheet,
     release_entries,
     release_stranded_queued,
+    archive_entries,
+    add_backlog_entry,
     save_draft_meta,
     read_draft_meta,
     find_book_row,
@@ -102,6 +110,8 @@ from sheets import (
     read_draft,
     clear_draft,
     batch_update_backlog_statuses,
+    update_backlog_types,
+    diff_backlog_edits,
     read_config,
     save_config,
     publish_episode,
@@ -315,6 +325,15 @@ def render_ingest_form():
     if st.session_state.get(_SK_INGEST_CATEGORY) not in categories:
         st.session_state.pop(_SK_INGEST_CATEGORY, None)
     st.selectbox("Category", options=categories, key=_SK_INGEST_CATEGORY)
+    st.selectbox(
+        "What is it?",
+        options=[""] + list(ITEM_TYPES),
+        format_func=_type_option_label,
+        key=_SK_INGEST_TYPE,
+        help="Cluster & Draft builds each episode around an episode idea. "
+        "Leave it on guess and the app works it out from the link and "
+        "your words. You can change it later on the Dashboard.",
+    )
     st.checkbox(
         "I need to research this",
         key=_SK_INGEST_RESEARCH,
@@ -324,31 +343,45 @@ def render_ingest_form():
     st.button("Add to Backlog", type="primary", on_click=_submit_ingest)
 
 
+def _type_option_label(value):
+    """Selectbox label for an item type; "" means let the app guess."""
+    return TYPE_LABELS.get(value, value) if value else "Let the app guess"
+
+
 def _transcribe_into_reflection():
-    """on_change for the mic: transcribe, append to the Reflection box."""
-    run = st.session_state.get(_SK_INGEST_MIC_RUN, 0)
-    audio = st.session_state.get(f"ingest_mic_{run}")
+    """on_change for the Add Content mic."""
+    _transcribe_into(
+        "ingest_mic", _SK_INGEST_MIC_RUN, _SK_INGEST_REFLECTION, _SK_INGEST_FLASH
+    )
+
+
+def _transcribe_into(mic_prefix, run_key, text_key, flash_key):
+    """
+    on_change for a mic: transcribe, append to the text box at text_key.
+
+    The recorder's key is f"{mic_prefix}_{run}". Bumping the run after a
+    good recording gives a fresh recorder for the next clip.
+    """
+    run = st.session_state.get(run_key, 0)
+    audio = st.session_state.get(f"{mic_prefix}_{run}")
     if audio is None:
         return  # recording cleared
     from gemini import transcribe_audio
     text, error = transcribe_audio(audio.getvalue(), audio.type or "audio/wav")
     if text:
-        current = (st.session_state.get(_SK_INGEST_REFLECTION) or "").rstrip()
-        st.session_state[_SK_INGEST_REFLECTION] = (
-            f"{current}\n\n{text}" if current else text
-        )
-        # A fresh recorder for the next clip.
-        st.session_state[_SK_INGEST_MIC_RUN] = run + 1
+        current = (st.session_state.get(text_key) or "").rstrip()
+        st.session_state[text_key] = f"{current}\n\n{text}" if current else text
+        st.session_state[run_key] = run + 1
     elif error:
-        st.session_state[_SK_INGEST_FLASH] = (
+        st.session_state[flash_key] = (
             "error", f"Couldn't type out the recording: {error}"
         )
     elif text is None:
-        st.session_state[_SK_INGEST_FLASH] = (
+        st.session_state[flash_key] = (
             "error", "Gemini isn't set up (no API key), so recordings can't be typed out."
         )
     else:
-        st.session_state[_SK_INGEST_FLASH] = (
+        st.session_state[flash_key] = (
             "warning", "Gemini didn't hear any words in that recording."
         )
 
@@ -375,6 +408,7 @@ def _submit_ingest():
         spreadsheet, url_clean, reflection_clean,
         st.session_state.get(_SK_INGEST_CATEGORY),
         needs_research=bool(st.session_state.get(_SK_INGEST_RESEARCH)),
+        entry_type=st.session_state.get(_SK_INGEST_TYPE) or "",
     )
     if success:
         if url_clean and not reflection_clean:
@@ -383,6 +417,7 @@ def _submit_ingest():
         st.session_state[_SK_INGEST_URL] = ""
         st.session_state[_SK_INGEST_REFLECTION] = ""
         st.session_state[_SK_INGEST_RESEARCH] = False
+        st.session_state[_SK_INGEST_TYPE] = ""
         st.session_state[_SK_INGEST_MIC_RUN] = (
             st.session_state.get(_SK_INGEST_MIC_RUN, 0) + 1
         )
@@ -407,8 +442,10 @@ def render_dashboard():
         )
         return
 
-    # Convert to a pandas DataFrame for easy filtering and display
-    df = pd.DataFrame(backlog_data)
+    # Convert to a pandas DataFrame for easy filtering and display.
+    # Type shows what Cluster & Draft treats each row as: the Type cell if
+    # you set one, otherwise the app's guess. Changing it here saves it.
+    df = pd.DataFrame(with_types(backlog_data))
 
     # --- Filters ---
     col1, col2 = st.columns(2)
@@ -447,7 +484,7 @@ def render_dashboard():
 
     # --- Editable Data Table ---
     # st.data_editor replaces the old st.dataframe + separate status form.
-    # Every column except Status is locked: only Status edits are saved, so
+    # Every column except Status and Type is locked: only those are saved, so
     # an edit anywhere else would look saved and silently vanish.
     # The editor's key includes the filters, so changing a filter starts a
     # fresh edit session. (Edits are tracked by row position, and a pending
@@ -458,7 +495,7 @@ def render_dashboard():
     # Summary sits next to Category, so ideas with no URL or a short
     # Reflection (book gap rows, for example) show their hook, not just
     # their Category. It used to be the last column, off screen.
-    leading = ["ID", "Date", "Category", "Summary", "Status"]
+    leading = ["ID", "Date", "Category", "Type", "Summary", "Status"]
     column_order = [c for c in leading if c in filtered_df.columns] + [
         c for c in filtered_df.columns if c not in leading
     ]
@@ -468,7 +505,7 @@ def render_dashboard():
         width="stretch",
         hide_index=True,
         column_order=column_order,
-        disabled=[c for c in filtered_df.columns if c != "Status"],
+        disabled=[c for c in filtered_df.columns if c not in ("Status", "Type")],
         column_config={
             "Summary": st.column_config.TextColumn(
                 "Summary", width="large",
@@ -484,26 +521,41 @@ def render_dashboard():
                 required=True,
                 help="Click to change the status of this entry.",
             ),
+            "Type": st.column_config.SelectboxColumn(
+                "Type",
+                options=list(ITEM_TYPES),
+                required=True,
+                width="small",
+                help="What Cluster & Draft treats this as. Each episode is "
+                "built around an Idea. Change a wrong guess here.",
+            ),
         },
         num_rows="fixed",
     )
 
     # --- Detect and Save Edits ---
     # Compare the edited table with what was shown, row by row, and save each
-    # changed Status against its entry ID (not its row position).
+    # changed Status and Type against its entry ID (not its row position).
     if st.button("Save Changes", type="primary"):
-        changes_by_status = {}
-        for (_, before), (_, after) in zip(filtered_df.iterrows(), edited_df.iterrows()):
-            if str(before["Status"]) != str(after["Status"]):
-                changes_by_status.setdefault(after["Status"], []).append(before["ID"])
+        changes_by_status, type_changes = diff_backlog_edits(
+            filtered_df.to_dict("records"), edited_df.to_dict("records")
+        )
 
-        if not changes_by_status:
+        if not changes_by_status and not type_changes:
             st.info("No changes to save.")
         else:
             save_count = 0
             for new_status, entry_ids in changes_by_status.items():
                 batch_update_backlog_statuses(spreadsheet, entry_ids, new_status)
                 save_count += len(entry_ids)
+            if type_changes:
+                saved = update_backlog_types(spreadsheet, type_changes)
+                if len(saved) < len(type_changes):
+                    st.warning(
+                        "Some types weren't saved: the sheet has no Type column. "
+                        "Reload the app to add it, then try again."
+                    )
+                save_count += len(saved)
 
             st.success(f"Updated {save_count} entry(ies)!")
             st.cache_data.clear()
@@ -633,12 +685,189 @@ def _restore_draft_from_sheet(backlog_data):
     }
 
 
+# Cluster & Draft: the "add a link" box and the won't-use action.
+_SK_CD_URL = "cd_add_url"
+_SK_CD_REFLECTION = "cd_add_reflection"
+_SK_CD_TYPE = "cd_add_type"
+_SK_CD_CATEGORY = "cd_add_category"
+_SK_CD_TARGET = "cd_add_target"
+_SK_CD_MIC_RUN = "cd_add_mic_run"
+_SK_CD_FLASH = "cd_flash"
+_NEXT_RUN = -1   # "Put it in" choice for "the next clustering run"
+
+
+def _categories():
+    config = load_config(spreadsheet, spreadsheet.id)
+    cat_json = config.get("categories", "")
+    return json.loads(cat_json) if cat_json else DEFAULT_CATEGORIES
+
+
+def _entry_box_key(run, cluster_index, entry_id):
+    return f"entry_checkbox_{run}_{cluster_index}_{entry_id}"
+
+
+def _submit_cluster_add():
+    """on_click for "Add it" in the Cluster & Draft add box."""
+    url = (st.session_state.get(_SK_CD_URL) or "").strip()
+    reflection = (st.session_state.get(_SK_CD_REFLECTION) or "").strip()
+    item_type = st.session_state.get(_SK_CD_TYPE) or TYPE_ARTICLE
+    if not url and not reflection:
+        st.session_state[_SK_CD_FLASH] = (
+            "error", "Please enter a link, a reflection, or both."
+        )
+        return
+    if url and not url.startswith(("http://", "https://")):
+        st.session_state[_SK_CD_FLASH] = (
+            "error", "The link must start with http:// or https://"
+        )
+        return
+
+    success, message, entry = add_backlog_entry(
+        spreadsheet, url, reflection, st.session_state.get(_SK_CD_CATEGORY),
+        needs_research=(item_type == TYPE_RESEARCH), entry_type=item_type,
+    )
+    if not success:
+        st.session_state[_SK_CD_FLASH] = ("warning", message)
+        return
+
+    entry["Type"] = item_type
+    target = st.session_state.get(_SK_CD_TARGET, _NEXT_RUN)
+    clusters = st.session_state.get(SK_CLUSTERS) or []
+    if target is not None and 0 <= target < len(clusters):
+        # Into the cluster he's working on, ticked, so it's in the draft.
+        clusters[target]["entry_ids"].append(entry["ID"])
+        st.session_state[SK_CLUSTER_ENTRIES] = (
+            list(st.session_state.get(SK_CLUSTER_ENTRIES) or []) + [entry]
+        )
+        run = st.session_state.get(SK_CLUSTER_RUN, 0)
+        st.session_state[_entry_box_key(run, target, entry["ID"])] = True
+        message += f", in {clusters[target]['cluster_name']}."
+    else:
+        message += ". It'll be in the next clustering run."
+    st.session_state[_SK_CD_FLASH] = ("success", message)
+    st.session_state[_SK_CD_URL] = ""
+    st.session_state[_SK_CD_REFLECTION] = ""
+    st.session_state[_SK_CD_MIC_RUN] = st.session_state.get(_SK_CD_MIC_RUN, 0) + 1
+    st.cache_data.clear()
+
+
+def _transcribe_into_cluster_add():
+    _transcribe_into("cd_add_mic", _SK_CD_MIC_RUN, _SK_CD_REFLECTION, _SK_CD_FLASH)
+
+
+def _render_add_link_box():
+    """A small capture box on Cluster & Draft, for links found mid-draft."""
+    clusters = st.session_state.get(SK_CLUSTERS) or []
+    with st.expander("Add a link or note you just found"):
+        st.text_input(
+            "Link", key=_SK_CD_URL, placeholder="https://...",
+            help="Optional. Leave blank for a note, idea or story.",
+        )
+        st.text_area(
+            "Reflection", key=_SK_CD_REFLECTION, height=100,
+            placeholder="Why it's worth using...",
+        )
+        st.audio_input(
+            "Or say it: record, and the words are added to the box above",
+            key=f"cd_add_mic_{st.session_state.get(_SK_CD_MIC_RUN, 0)}",
+            on_change=_transcribe_into_cluster_add,
+        )
+        col1, col2 = st.columns(2)
+        with col1:
+            st.selectbox(
+                "What is it?", options=ITEM_TYPES, index=ITEM_TYPES.index(TYPE_ARTICLE),
+                format_func=lambda t: TYPE_LABELS[t], key=_SK_CD_TYPE,
+            )
+        with col2:
+            categories = _categories()
+            if st.session_state.get(_SK_CD_CATEGORY) not in categories:
+                st.session_state.pop(_SK_CD_CATEGORY, None)
+            st.selectbox("Category", options=categories, key=_SK_CD_CATEGORY)
+        options = [_NEXT_RUN] + list(range(len(clusters)))
+        if st.session_state.get(_SK_CD_TARGET) not in options:
+            st.session_state.pop(_SK_CD_TARGET, None)
+        st.selectbox(
+            "Put it in",
+            options=options,
+            format_func=lambda i: (
+                "The next clustering run" if i == _NEXT_RUN
+                else clusters[i]["cluster_name"]
+            ),
+            key=_SK_CD_TARGET,
+        )
+        st.button("Add it", type="primary", on_click=_submit_cluster_add)
+
+
+def _set_aside(entry_id, reason_key):
+    """on_click for "Set it aside": archive the entry and drop it from view."""
+    reason = st.session_state.get(reason_key) or ""
+    archived = archive_entries(spreadsheet, [entry_id], reason)
+    if not archived:
+        st.session_state[_SK_CD_FLASH] = (
+            "error", f"Couldn't find entry #{entry_id} in the sheet."
+        )
+        return
+    key = str(entry_id)
+    st.session_state[SK_CLUSTERS] = [
+        dict(c, entry_ids=[e for e in c["entry_ids"] if str(e) != key])
+        for c in st.session_state.get(SK_CLUSTERS) or []
+    ]
+    st.session_state[SK_CLUSTER_MISSING] = [
+        e for e in st.session_state.get(SK_CLUSTER_MISSING) or [] if str(e) != key
+    ]
+    st.session_state[SK_CLUSTER_ENTRIES] = [
+        e for e in st.session_state.get(SK_CLUSTER_ENTRIES) or [] if str(e["ID"]) != key
+    ]
+    st.session_state[_SK_CD_FLASH] = (
+        "success",
+        f"Set aside entry #{entry_id}. It's Archived now, so clustering skips "
+        "it. To bring it back, set it to New on the Dashboard.",
+    )
+    st.cache_data.clear()
+
+
+def _render_entry(entry, run, cluster_index, is_anchor):
+    """One item in a cluster: tick box, link, reflection, won't-use."""
+    entry_id = entry["ID"]
+    item_type = infer_type(entry)
+    # Labelled by the Summary's opening sentence (the idea's hook), else
+    # the site, else the reflection. Its type comes first.
+    category = md_escape(entry.get("Category") or "N/A")
+    label = md_escape(entry_label(entry))
+    prefix = "**Episode idea:**" if is_anchor else f"*{TYPE_LABELS[item_type]}:*"
+    checked = st.checkbox(
+        f"{prefix} {label}  ({category})",
+        key=_entry_box_key(run, cluster_index, entry_id),
+    )
+    link = entry_link(entry)
+    if link:
+        st.caption(link)
+    reflection = str(entry.get("Reflection") or "").strip()
+    if reflection:
+        st.caption(md_escape(reflection))
+    with st.popover("Won't use"):
+        reason_key = f"wont_use_reason_{run}_{entry_id}"
+        st.text_input(
+            "Why? (optional, saved with the entry)", key=reason_key,
+            placeholder="Duplicate, didn't hold up on a reread...",
+        )
+        st.button(
+            "Set it aside", key=f"wont_use_{run}_{entry_id}",
+            on_click=_set_aside, args=(entry_id, reason_key),
+        )
+    return checked
+
+
 def _render_clustering_step(backlog_data):
-    """Steps 1-2: Run Gemini clustering and display cluster checkboxes."""
+    """Steps 1-2: Run Gemini clustering and display the episode clusters."""
     df = pd.DataFrame(backlog_data)
 
     # Filter to only New and Reviewed entries (ready for clustering)
     clusterizable = df[df["Status"].isin(["New", "Reviewed"])]
+
+    flash = st.session_state.pop(_SK_CD_FLASH, None)
+    if flash:
+        getattr(st, flash[0])(flash[1])
 
     if clusterizable.empty:
         st.info(
@@ -646,13 +875,17 @@ def _render_clustering_step(backlog_data):
             "Update entry statuses on the Dashboard first."
         )
     else:
-        st.write(f"**{len(clusterizable)} entries** ready for clustering.")
+        records = clusterizable.to_dict("records")
+        st.write(
+            f"**{len(clusterizable)} items** ready: "
+            f"{describe_counts(type_counts(records))}."
+        )
 
         if st.button("Cluster Links", type="primary"):
-            with st.spinner("Asking Gemini to find themes in your links..."):
+            with st.spinner("Asking Gemini to build episodes around your ideas..."):
                 from gemini import cluster_entries
 
-                entries_for_clustering = clusterizable.to_dict("records")
+                entries_for_clustering = with_types(records)
                 clusters, error = cluster_entries(entries_for_clustering)
 
                 if clusters is None:
@@ -680,6 +913,8 @@ def _render_clustering_step(backlog_data):
                     st.session_state[SK_CLUSTER_ENTRIES] = entries_for_clustering
                     st.session_state[SK_CLUSTER_MISSING] = missing
 
+    _render_add_link_box()
+
     # --- Display Clusters (if they exist in session state) ---
     if SK_CLUSTERS in st.session_state:
         clusters = st.session_state[SK_CLUSTERS]
@@ -688,67 +923,65 @@ def _render_clustering_step(backlog_data):
         }
 
         st.divider()
-        st.subheader("Step 2: Select Clusters & Articles")
+        st.subheader("Step 2: Pick Episodes & Items")
         st.caption(
-            "Check the clusters you want to include. "
-            "Expand each cluster to select or deselect individual articles."
+            "Each cluster is one possible episode, built around one of your "
+            "episode ideas. Tick the ones you want. Open a cluster to pick "
+            "items, or set one aside with Won't use."
         )
         missing = st.session_state.get(SK_CLUSTER_MISSING) or []
         if missing:
-            st.warning(
-                f"Gemini left {len(missing)} entries out of every theme. "
-                "They're in the Unclustered group at the bottom so they "
-                "don't get lost."
+            st.info(
+                f"{len(missing)} items didn't fit any episode idea this "
+                "time. They're in Not paired yet at the bottom."
             )
 
         run = st.session_state.get(SK_CLUSTER_RUN, 0)
         selected_clusters = []
 
         for i, cluster in enumerate(clusters):
-            entry_keys = [
-                f"entry_checkbox_{run}_{i}_{entry_id}"
-                for entry_id in cluster["entry_ids"]
+            entries = [
+                entries_lookup[e] for e in cluster["entry_ids"] if e in entries_lookup
             ]
-            # Ticking a cluster ticks (or unticks) all of its articles. The
-            # old code passed value=cluster_checked to the article boxes,
-            # which Streamlit ignores once a box exists, so ticking a
-            # cluster after opening it selected nothing.
-            st.checkbox(
-                f"**{cluster['cluster_name']}** — {cluster['description']}",
-                key=f"cluster_checkbox_{run}_{i}",
-                on_change=_set_entry_boxes,
-                args=(f"cluster_checkbox_{run}_{i}", entry_keys),
-            )
+            if not entries:
+                continue
+            entry_keys = [
+                _entry_box_key(run, i, entry_id) for entry_id in cluster["entry_ids"]
+            ]
+            anchor = cluster.get("anchor_id")
+            with st.container(border=True):
+                # Ticking a cluster ticks (or unticks) all of its items.
+                description = md_escape(cluster.get("description") or "")
+                st.checkbox(
+                    f"**{md_escape(cluster['cluster_name'])}**"
+                    + (f": {description}" if description else ""),
+                    key=f"cluster_checkbox_{run}_{i}",
+                    on_change=_set_entry_boxes,
+                    args=(f"cluster_checkbox_{run}_{i}", entry_keys),
+                )
+                support = [e for e in entries if e["ID"] != anchor]
+                counts = describe_counts(type_counts(support))
+                st.caption(
+                    f"With: {counts}." if counts and anchor is not None
+                    else (counts + "." if counts else "Nothing paired with it yet.")
+                )
 
-            entry_count = len(cluster["entry_ids"])
-            with st.expander(
-                f"View entries ({entry_count} articles)"
-            ):
-                selected_entry_ids = []
-                for entry_id in cluster["entry_ids"]:
-                    entry = entries_lookup.get(entry_id, {})
-                    if entry:
-                        # Labelled by the Summary's opening sentence (the
-                        # idea's hook), else the site, else the ID. Before,
-                        # rows with no URL showed only their Category.
-                        category = md_escape(entry.get("Category") or "N/A")
-                        entry_checked = st.checkbox(
-                            f"{md_escape(entry_label(entry))}  ({category})",
-                            key=f"entry_checkbox_{run}_{i}_{entry_id}",
-                        )
-                        link = entry_link(entry)
-                        if link:
-                            st.caption(link)
-                        reflection = entry.get("Reflection", "No reflection")
-                        st.caption(f"  {reflection}")
+                with st.expander(f"View items ({len(entries)})"):
+                    selected_entry_ids = []
+                    for entry in entries:
+                        if _render_entry(entry, run, i, entry["ID"] == anchor):
+                            selected_entry_ids.append(entry["ID"])
 
-                        if entry_checked:
-                            selected_entry_ids.append(entry_id)
+                prompt = (cluster.get("research_prompt") or "").strip()
+                if prompt:
+                    with st.expander("Research prompt"):
+                        st.caption("Copy this into your research tool to fill the gaps.")
+                        st.code(prompt, language=None, wrap_lines=True)
 
             if selected_entry_ids:
                 selected_clusters.append({
                     "cluster_name": cluster["cluster_name"],
-                    "description": cluster["description"],
+                    "description": cluster.get("description", ""),
                     "entry_ids": selected_entry_ids,
                 })
 
@@ -770,8 +1003,9 @@ def _render_draft_generation_step(entries_lookup):
 
     total_articles = sum(len(c["entry_ids"]) for c in selected_clusters)
     st.write(
-        f"**{len(selected_clusters)} clusters** with "
-        f"**{total_articles} articles** selected."
+        f"**{len(selected_clusters)} "
+        f"{'cluster' if len(selected_clusters) == 1 else 'clusters'}** with "
+        f"**{total_articles} {'item' if total_articles == 1 else 'items'}** selected."
     )
 
     if st.button("Generate Draft", type="primary"):
@@ -1302,7 +1536,7 @@ def render_cluster_and_draft():
     """The AI-powered clustering and draft generation page.
 
     Workflow:
-    1. Click "Cluster Links" → Gemini groups your New/Reviewed entries into topics
+    1. Click "Cluster Links" → Gemini builds episodes around your ideas
     2. Review clusters, uncheck any you want to skip
     3. Click "Generate Draft" → the draft is built from your reflections,
        with Gemini's reminders about each link underneath
@@ -1336,8 +1570,9 @@ def render_cluster_and_draft():
     # --- Step 1: Clustering ---
     st.subheader("Step 1: Cluster Your Links")
     st.caption(
-        "Takes all your New and Reviewed entries and groups them into "
-        "topic clusters using Gemini AI."
+        "Takes your New and Reviewed items and builds possible episodes, "
+        "each around one of your episode ideas, with the articles and "
+        "stories that fit it and a research prompt for the gaps."
     )
 
     backlog_data = load_backlog(spreadsheet, spreadsheet.id)
