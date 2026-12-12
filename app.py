@@ -75,10 +75,12 @@ _SK_INGEST_URL = "ingest_url"
 _SK_INGEST_REFLECTION = "ingest_reflection"
 _SK_INGEST_CATEGORY = "ingest_category"
 _SK_INGEST_RESEARCH = "ingest_needs_research"
+_SK_INGEST_TYPE = "ingest_type"
 _SK_INGEST_MIC_RUN = "ingest_mic_run"
 _SK_INGEST_FLASH = "ingest_flash"
 _INGEST_PERSISTED_KEYS = (
     _SK_INGEST_URL, _SK_INGEST_REFLECTION, _SK_INGEST_CATEGORY, _SK_INGEST_RESEARCH,
+    _SK_INGEST_TYPE,
 )
 
 # Starter books loaded from an optional JSON file (gitignored — personal data).
@@ -108,6 +110,8 @@ from sheets import (
     read_draft,
     clear_draft,
     batch_update_backlog_statuses,
+    update_backlog_types,
+    diff_backlog_edits,
     read_config,
     save_config,
     publish_episode,
@@ -321,6 +325,15 @@ def render_ingest_form():
     if st.session_state.get(_SK_INGEST_CATEGORY) not in categories:
         st.session_state.pop(_SK_INGEST_CATEGORY, None)
     st.selectbox("Category", options=categories, key=_SK_INGEST_CATEGORY)
+    st.selectbox(
+        "What is it?",
+        options=[""] + list(ITEM_TYPES),
+        format_func=_type_option_label,
+        key=_SK_INGEST_TYPE,
+        help="Cluster & Draft builds each episode around an episode idea. "
+        "Leave it on guess and the app works it out from the link and "
+        "your words. You can change it later on the Dashboard.",
+    )
     st.checkbox(
         "I need to research this",
         key=_SK_INGEST_RESEARCH,
@@ -328,6 +341,11 @@ def render_ingest_form():
         "whether a URL is present.",
     )
     st.button("Add to Backlog", type="primary", on_click=_submit_ingest)
+
+
+def _type_option_label(value):
+    """Selectbox label for an item type; "" means let the app guess."""
+    return TYPE_LABELS.get(value, value) if value else "Let the app guess"
 
 
 def _transcribe_into_reflection():
@@ -390,6 +408,7 @@ def _submit_ingest():
         spreadsheet, url_clean, reflection_clean,
         st.session_state.get(_SK_INGEST_CATEGORY),
         needs_research=bool(st.session_state.get(_SK_INGEST_RESEARCH)),
+        entry_type=st.session_state.get(_SK_INGEST_TYPE) or "",
     )
     if success:
         if url_clean and not reflection_clean:
@@ -398,6 +417,7 @@ def _submit_ingest():
         st.session_state[_SK_INGEST_URL] = ""
         st.session_state[_SK_INGEST_REFLECTION] = ""
         st.session_state[_SK_INGEST_RESEARCH] = False
+        st.session_state[_SK_INGEST_TYPE] = ""
         st.session_state[_SK_INGEST_MIC_RUN] = (
             st.session_state.get(_SK_INGEST_MIC_RUN, 0) + 1
         )
@@ -422,8 +442,10 @@ def render_dashboard():
         )
         return
 
-    # Convert to a pandas DataFrame for easy filtering and display
-    df = pd.DataFrame(backlog_data)
+    # Convert to a pandas DataFrame for easy filtering and display.
+    # Type shows what Cluster & Draft treats each row as: the Type cell if
+    # you set one, otherwise the app's guess. Changing it here saves it.
+    df = pd.DataFrame(with_types(backlog_data))
 
     # --- Filters ---
     col1, col2 = st.columns(2)
@@ -462,7 +484,7 @@ def render_dashboard():
 
     # --- Editable Data Table ---
     # st.data_editor replaces the old st.dataframe + separate status form.
-    # Every column except Status is locked: only Status edits are saved, so
+    # Every column except Status and Type is locked: only those are saved, so
     # an edit anywhere else would look saved and silently vanish.
     # The editor's key includes the filters, so changing a filter starts a
     # fresh edit session. (Edits are tracked by row position, and a pending
@@ -473,7 +495,7 @@ def render_dashboard():
     # Summary sits next to Category, so ideas with no URL or a short
     # Reflection (book gap rows, for example) show their hook, not just
     # their Category. It used to be the last column, off screen.
-    leading = ["ID", "Date", "Category", "Summary", "Status"]
+    leading = ["ID", "Date", "Category", "Type", "Summary", "Status"]
     column_order = [c for c in leading if c in filtered_df.columns] + [
         c for c in filtered_df.columns if c not in leading
     ]
@@ -483,7 +505,7 @@ def render_dashboard():
         width="stretch",
         hide_index=True,
         column_order=column_order,
-        disabled=[c for c in filtered_df.columns if c != "Status"],
+        disabled=[c for c in filtered_df.columns if c not in ("Status", "Type")],
         column_config={
             "Summary": st.column_config.TextColumn(
                 "Summary", width="large",
@@ -499,26 +521,41 @@ def render_dashboard():
                 required=True,
                 help="Click to change the status of this entry.",
             ),
+            "Type": st.column_config.SelectboxColumn(
+                "Type",
+                options=list(ITEM_TYPES),
+                required=True,
+                width="small",
+                help="What Cluster & Draft treats this as. Each episode is "
+                "built around an Idea. Change a wrong guess here.",
+            ),
         },
         num_rows="fixed",
     )
 
     # --- Detect and Save Edits ---
     # Compare the edited table with what was shown, row by row, and save each
-    # changed Status against its entry ID (not its row position).
+    # changed Status and Type against its entry ID (not its row position).
     if st.button("Save Changes", type="primary"):
-        changes_by_status = {}
-        for (_, before), (_, after) in zip(filtered_df.iterrows(), edited_df.iterrows()):
-            if str(before["Status"]) != str(after["Status"]):
-                changes_by_status.setdefault(after["Status"], []).append(before["ID"])
+        changes_by_status, type_changes = diff_backlog_edits(
+            filtered_df.to_dict("records"), edited_df.to_dict("records")
+        )
 
-        if not changes_by_status:
+        if not changes_by_status and not type_changes:
             st.info("No changes to save.")
         else:
             save_count = 0
             for new_status, entry_ids in changes_by_status.items():
                 batch_update_backlog_statuses(spreadsheet, entry_ids, new_status)
                 save_count += len(entry_ids)
+            if type_changes:
+                saved = update_backlog_types(spreadsheet, type_changes)
+                if len(saved) < len(type_changes):
+                    st.warning(
+                        "Some types weren't saved: the sheet has no Type column. "
+                        "Reload the app to add it, then try again."
+                    )
+                save_count += len(saved)
 
             st.success(f"Updated {save_count} entry(ies)!")
             st.cache_data.clear()

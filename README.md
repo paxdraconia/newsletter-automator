@@ -4,7 +4,7 @@ A Streamlit app for managing newsletter content using Google Sheets as a databas
 
 ## Features
 
-- **Episodes built around your ideas** — Each backlog item is an episode idea, an article, a story or a research question. Gemini builds one cluster per episode idea, pairs it with the articles and stories that fit, and suggests a research prompt for the gaps. It never puts two ideas in one cluster
+- **Episodes built around your ideas** — Each backlog item is an episode idea, an article, a story or a research question. Gemini builds one cluster per episode idea, pairs it with the articles and stories that fit, and suggests a research prompt for the gaps. It never puts two ideas in one cluster. The app guesses each item's type; the Type column (set on Add Content or the Dashboard) fixes a wrong guess
 - **Add or set aside while you draft** — Cluster & Draft has a box for a link you just found (straight into the cluster you're working on) and a Won't use button that archives an item, with your reason if you give one
 - **Drafts built from your reflections** — Each link becomes a quoted title link with your reflection under it, in the Nerd Out issue format. No AI-written commentary, intro or closing
 - **Reminders, not rewrites** — Gemini writes a one or two sentence summary and key points for each link, shown in a collapsed panel under your writing

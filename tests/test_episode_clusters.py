@@ -21,7 +21,8 @@ from item_types import (
 )
 from sheets import (
     BACKLOG_HEADERS, BACKLOG_TAB, add_backlog_entry, add_to_backlog,
-    archive_entries, read_backlog,
+    archive_entries, diff_backlog_edits, ensure_tabs, read_backlog,
+    update_backlog_types,
 )
 
 
@@ -163,6 +164,8 @@ def test_cluster_prompt_sends_types_and_asks_for_research_prompts(monkeypatch):
 
 
 def test_add_backlog_entry_returns_the_new_row(spreadsheet):
+    # A sheet from before the Type column existed.
+    spreadsheet._tabs[BACKLOG_TAB] = FakeWorksheet(BACKLOG_HEADERS[:-1])
     seed_backlog(spreadsheet, [{"ID": 7}])
     ok, msg, entry = add_backlog_entry(
         spreadsheet, "https://x.test/new", "Found it mid draft", "Tech",
@@ -171,13 +174,12 @@ def test_add_backlog_entry_returns_the_new_row(spreadsheet):
     assert ok and msg == "Added entry #8"
     assert entry["ID"] == 8 and entry["URL"] == "https://x.test/new"
     assert entry["Status"] == "New" and entry["Reflection"] == "Found it mid draft"
-    # No Type column in the sheet: nothing is written past the usual columns.
-    assert len(spreadsheet.worksheet(BACKLOG_TAB).rows[-1]) == len(BACKLOG_HEADERS)
-    assert "Type" not in entry
+    # No Type column in the sheet: nothing is written past the old columns.
+    assert len(spreadsheet.worksheet(BACKLOG_TAB).rows[-1]) == len(BACKLOG_HEADERS) - 1
+    assert not entry.get("Type")
 
 
-def test_type_is_saved_only_when_the_sheet_has_a_type_column(spreadsheet):
-    spreadsheet._tabs[BACKLOG_TAB] = FakeWorksheet(BACKLOG_HEADERS + ["Type"])
+def test_type_is_saved_in_the_type_column(spreadsheet):
     ok, _, entry = add_backlog_entry(
         spreadsheet, "", "Recount the bank story", "L&D", entry_type=TYPE_STORY,
     )
@@ -219,3 +221,84 @@ def test_wont_use_without_a_reason_leaves_the_reflection(spreadsheet):
     row = read_backlog(spreadsheet)[0]
     assert row["Status"] == "Archived" and row["Reflection"] == "Mine"
     assert archive_entries(spreadsheet, [99], "gone") == []
+
+
+# --- The Type column ------------------------------------------------------------
+
+
+def test_type_column_is_the_last_backlog_column():
+    assert BACKLOG_HEADERS[-1] == "Type"
+    assert BACKLOG_HEADERS.index("Summary") == 8   # the old columns don't move
+
+
+def test_set_types_and_clear_one(spreadsheet):
+    seed_backlog(spreadsheet, [{"ID": 1, "Status": "New"}, {"ID": 2, "Status": "New"}])
+    assert update_backlog_types(spreadsheet, {1: TYPE_STORY, 2: TYPE_IDEA, 9: TYPE_IDEA}) \
+        == [1, 2]
+    rows = {r["ID"]: r for r in read_backlog(spreadsheet)}
+    assert rows[1]["Type"] == TYPE_STORY and rows[2]["Type"] == TYPE_IDEA
+    update_backlog_types(spreadsheet, {1: ""})
+    assert read_backlog(spreadsheet)[0]["Type"] == ""
+
+
+def test_types_not_written_before_the_column_exists(spreadsheet):
+    spreadsheet._tabs[BACKLOG_TAB] = FakeWorksheet(BACKLOG_HEADERS[:-1])
+    seed_backlog(spreadsheet, [{"ID": 1}])
+    assert update_backlog_types(spreadsheet, {1: TYPE_STORY}) == []
+
+
+class _MigratingSheet:
+    """Just enough of a worksheet for ensure_tabs' header check."""
+
+    def __init__(self, headers):
+        self.title = BACKLOG_TAB
+        self.header = list(headers)
+        self.col_count = len(headers)
+        self.updates = []
+
+    def row_values(self, n):
+        return list(self.header)
+
+    def resize(self, cols):
+        self.col_count = cols
+
+    def update(self, values, range_str):
+        self.updates.append((values, range_str))
+        self.header += values[0]
+
+
+def test_ensure_tabs_adds_only_the_type_header():
+    import sheets as sheets_module
+
+    old = _MigratingSheet(BACKLOG_HEADERS[:-1])
+    others = {
+        name: _MigratingSheet(headers)
+        for name, headers in sheets_module.ALL_TABS.items() if name != BACKLOG_TAB
+    }
+
+    class _Book:
+        def worksheets(self):
+            return [old] + [type("W", (), {"title": n})() for n in others]
+
+        def worksheet(self, name):
+            return old if name == BACKLOG_TAB else others[name]
+
+    ensure_tabs(_Book())
+    assert old.updates == [([["Type"]], "J1:J1")]
+    assert old.header == BACKLOG_HEADERS
+
+
+def test_dashboard_saves_only_real_edits():
+    before = [
+        {"ID": 1, "Status": "New", "Type": "Article"},
+        {"ID": 2, "Status": "New", "Type": "Idea"},
+        {"ID": 3, "Status": "New", "Type": "Story"},
+    ]
+    after = [
+        {"ID": 1, "Status": "New", "Type": "Story"},      # a wrong guess fixed
+        {"ID": 2, "Status": "Archived", "Type": "Idea"},
+        {"ID": 3, "Status": "New", "Type": "Story"},      # untouched
+    ]
+    statuses, types = diff_backlog_edits(before, after)
+    assert statuses == {"Archived": [2]}
+    assert types == {1: "Story"}

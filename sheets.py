@@ -39,6 +39,7 @@ BACKLOG_HEADERS = [
     "Needs_Research",   # TRUE/FALSE — set at capture. Independent of whether a URL exists.
     "Parent_ID",        # non-empty => derived by the research agent from that entry
     "Summary",          # machine-written one-liner. NEVER written to Reflection.
+    "Type",             # Idea, Article, Story or Research (item_types.py). Blank = guessed.
 ]
 
 BOOK_TAB = "Book_Ledger"
@@ -320,8 +321,8 @@ def add_backlog_entry(spreadsheet, url, reflection, category, needs_research=Fal
         needs_research: Whether this entry needs the research agent to
             investigate it (independent of whether a URL is present)
         entry_type: Idea, Article, Story or Research (see item_types.py).
-            Saved only if the sheet has a Type column; the app never adds
-            that column by itself.
+            Blank leaves the Type cell empty, so the app guesses. Saved only
+            if the sheet has a Type column (ensure_tabs adds it on start).
 
     Returns:
         A tuple of (success: bool, message: str, entry: dict or None)
@@ -361,7 +362,7 @@ def add_backlog_entry(spreadsheet, url, reflection, category, needs_research=Fal
     ]
     entry = dict(zip(BACKLOG_HEADERS, [
         next_id, date_str, url, reflection, category, status,
-        needs_research_str, "", "",
+        needs_research_str, "", "", "",
     ]))
 
     # A Type column, if the sheet has one, can sit anywhere after the
@@ -388,6 +389,50 @@ def update_backlog_status(spreadsheet, entry_id, new_status):
     the wrong row as soon as the sheet is sorted or a row is deleted.)
     """
     batch_update_backlog_statuses(spreadsheet, [entry_id], new_status)
+
+
+def diff_backlog_edits(before_rows, after_rows):
+    """
+    Compares the Dashboard table before and after editing, row by row.
+
+    Returns ({new_status: [ids]}, {id: new_type}) for the rows whose Status
+    or Type changed. Rows are matched by position, and each change is saved
+    against the entry's ID from the "before" row.
+    """
+    status_changes, type_changes = {}, {}
+    for before, after in zip(before_rows, after_rows):
+        if str(before.get("Status")) != str(after.get("Status")):
+            status_changes.setdefault(after.get("Status"), []).append(before.get("ID"))
+        if "Type" in before and str(before.get("Type")) != str(after.get("Type")):
+            type_changes[before.get("ID")] = after.get("Type")
+    return status_changes, type_changes
+
+
+def update_backlog_types(spreadsheet, types_by_id):
+    """
+    Writes the Type column for the given entries: {entry_id: "Story", ...}.
+    An empty value clears the cell, so the app goes back to guessing.
+
+    Returns the list of IDs that were found and written.
+    """
+    worksheet = spreadsheet.worksheet(BACKLOG_TAB)
+    header = [str(h).strip() for h in worksheet.row_values(1)]
+    if "Type" not in header:
+        logger.warning("Inbound_Backlog has no Type column; types not saved")
+        return []
+    type_col = header.index("Type") + 1
+    rows_by_id = _row_numbers_by_id(worksheet)
+    written, cells = [], []
+    for entry_id, value in types_by_id.items():
+        sheet_row = rows_by_id.get(_id_key(entry_id))
+        if sheet_row is None:
+            logger.warning("Backlog entry %s not found; type not changed", entry_id)
+            continue
+        written.append(entry_id)
+        cells.append(gspread.Cell(row=sheet_row, col=type_col, value=str(value or "")))
+    if cells:
+        worksheet.update_cells(cells, value_input_option="RAW")
+    return written
 
 
 WONT_USE_PREFIX = "Won't use"
