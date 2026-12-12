@@ -966,8 +966,9 @@ def _render_draft_generation_step(entries_lookup):
 
     total_articles = sum(len(c["entry_ids"]) for c in selected_clusters)
     st.write(
-        f"**{len(selected_clusters)} clusters** with "
-        f"**{total_articles} articles** selected."
+        f"**{len(selected_clusters)} "
+        f"{'cluster' if len(selected_clusters) == 1 else 'clusters'}** with "
+        f"**{total_articles} {'item' if total_articles == 1 else 'items'}** selected."
     )
 
     if st.button("Generate Draft", type="primary"):

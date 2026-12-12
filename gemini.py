@@ -206,7 +206,7 @@ LONE_IDEA_DESCRIPTION = "No articles or stories paired with this idea yet."
 def _lone_idea_cluster(entry):
     """A cluster holding one episode idea that nothing was paired with."""
     from draft_format import entry_label
-    name = entry_label(entry)
+    name = entry_label(entry).rstrip(" .")
     if len(name) > 60:
         name = name[:60].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
     return {
