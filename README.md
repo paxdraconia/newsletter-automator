@@ -4,7 +4,8 @@ A Streamlit app for managing newsletter content using Google Sheets as a databas
 
 ## Features
 
-- **AI-powered topic clustering** — Gemini groups your saved links into thematic clusters
+- **Episodes built around your ideas** — Each backlog item is an episode idea, an article, a story or a research question. Gemini builds one cluster per episode idea, pairs it with the articles and stories that fit, and suggests a research prompt for the gaps. It never puts two ideas in one cluster
+- **Add or set aside while you draft** — Cluster & Draft has a box for a link you just found (straight into the cluster you're working on) and a Won't use button that archives an item, with your reason if you give one
 - **Drafts built from your reflections** — Each link becomes a quoted title link with your reflection under it, in the Nerd Out issue format. No AI-written commentary, intro or closing
 - **Reminders, not rewrites** — Gemini writes a one or two sentence summary and key points for each link, shown in a collapsed panel under your writing
 - **Say your reflection** — A record button sits right under the Reflection box on Add Content. Gemini types out what you said and adds it to whatever is already in the box, for you to edit before saving
@@ -100,6 +101,7 @@ streamlit run app.py
 | `config.py` | Authentication — credential loading for local + cloud |
 | `sheets.py` | Data layer — all Google Sheets CRUD operations |
 | `gemini.py` | AI layer — Gemini API for clustering, per-link reminders, and book suggestions |
+| `item_types.py` | Works out whether a backlog item is an episode idea, article, story or research question |
 | `draft_format.py` | Builds the draft from your reflections in the issue format (no AI) |
 | `kinney-voice/SKILL.md` | The kinney-voice style guide (the Claude skill's source; the app no longer reads it) |
 | `constants.py` | Shared constants — session keys, section names, defaults |

@@ -6,7 +6,8 @@ This module handles all interactions with the Gemini API. The Streamlit UI
 
 How it works:
 - We send the user's collected links and reflections to Gemini
-- Gemini groups them into topic clusters (semantic similarity)
+- Gemini builds possible episodes, each around one episode idea, with
+  the articles and stories that fit it and a research prompt for the gaps
 - For each link in a draft, Gemini writes a short reminder of what the
   source was about (summary + key points). It never writes the draft itself:
   see draft_format.py.
@@ -198,88 +199,148 @@ def fetch_all_titles(entries_lookup):
     return {url: page["title"] for url, page in fetch_all_pages(entries_lookup).items()}
 
 
-UNCLUSTERED_NAME = "Unclustered"
+UNCLUSTERED_NAME = "Not paired yet"
+LONE_IDEA_DESCRIPTION = "No articles or stories paired with this idea yet."
+
+
+def _lone_idea_cluster(entry):
+    """A cluster holding one episode idea that nothing was paired with."""
+    from draft_format import entry_label
+    name = entry_label(entry)
+    if len(name) > 60:
+        name = name[:60].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
+    return {
+        "cluster_name": name,
+        "description": LONE_IDEA_DESCRIPTION,
+        "entry_ids": [entry["ID"]],
+        "anchor_id": entry["ID"],
+        "research_prompt": "",
+    }
 
 
 def reconcile_clusters(clusters, entries):
     """
     Checks Gemini's clusters against the entries it was given.
 
-    Gemini is told every entry belongs to exactly one cluster, but nothing
+    Gemini is told each entry belongs to at most one cluster, but nothing
     enforced it: an entry it skipped silently vanished from the page, and an
     entry in two clusters was queued and published twice. This:
       * drops IDs that weren't in the input,
       * keeps an entry only in the first cluster that lists it,
-      * collects skipped entries into an "Unclustered" group, and
+      * collects skipped entries into a "Not paired yet" group, and
       * makes cluster names unique (they become section names).
+
+    When the entries carry a "Type" (see item_types.py), each cluster is
+    built around one episode idea:
+      * a cluster holds at most one Idea, which goes first as its anchor,
+      * an Idea Gemini skipped, or put in a cluster that already had one,
+        gets a cluster of its own, so no idea is lost or doubled up.
 
     IDs are matched as strings but returned with the type used in `entries`.
 
-    Returns (clusters, missing_ids) where missing_ids are the entries Gemini
-    left out (now in the Unclustered group).
+    Returns (clusters, missing_ids) where missing_ids are the entries left
+    in the "Not paired yet" group.
     """
+    from item_types import TYPE_IDEA
+
     by_key = {str(e["ID"]): e["ID"] for e in entries}
+    entry_by_key = {str(e["ID"]): e for e in entries}
+
+    def is_idea(key):
+        return entry_by_key[key].get("Type") == TYPE_IDEA
+
     seen = set()
     used_names = set()
     cleaned = []
-    for cluster in clusters or []:
-        ids = []
-        for raw_id in cluster.get("entry_ids", []):
-            key = str(raw_id)
-            if key in by_key and key not in seen:
-                seen.add(key)
-                ids.append(by_key[key])
-        if not ids:
-            continue
-        name = str(cluster.get("cluster_name") or "Untitled").strip() or "Untitled"
+    spare_ideas = []
+
+    def unique(name):
         base, n = name, 2
         while name in used_names:
             name = f"{base} ({n})"
             n += 1
         used_names.add(name)
+        return name
+
+    for cluster in clusters or []:
+        keys = []
+        for raw_id in cluster.get("entry_ids", []):
+            key = str(raw_id)
+            if key in by_key and key not in seen:
+                seen.add(key)
+                keys.append(key)
+
+        # One idea per cluster. Gemini's anchor if it's an idea in this
+        # cluster, else the first idea listed. Other ideas are set aside.
+        idea_keys = [k for k in keys if is_idea(k)]
+        anchor = str(cluster.get("anchor_id") or "")
+        if anchor not in idea_keys:
+            anchor = idea_keys[0] if idea_keys else ""
+        spare_ideas.extend(k for k in idea_keys if k != anchor)
+        keys = [k for k in keys if not is_idea(k)]
+        if anchor:
+            keys.insert(0, anchor)
+
+        if not keys:
+            continue
+        name = str(cluster.get("cluster_name") or "Untitled").strip() or "Untitled"
         cleaned.append({
-            "cluster_name": name,
+            "cluster_name": unique(name),
             "description": cluster.get("description", ""),
-            "entry_ids": ids,
+            "entry_ids": [by_key[k] for k in keys],
+            "anchor_id": by_key[anchor] if anchor else None,
+            "research_prompt": str(cluster.get("research_prompt") or "").strip(),
         })
 
-    missing = [by_key[k] for k in by_key if k not in seen]
+    # Ideas that were skipped or doubled up get a cluster each.
+    left_out = [k for k in by_key if k not in seen]
+    for key in spare_ideas + [k for k in left_out if is_idea(k)]:
+        lone = _lone_idea_cluster(entry_by_key[key])
+        lone["cluster_name"] = unique(lone["cluster_name"])
+        cleaned.append(lone)
+
+    missing = [by_key[k] for k in left_out if not is_idea(k)]
     if missing:
-        name = UNCLUSTERED_NAME
-        n = 2
-        while name in used_names:
-            name = f"{UNCLUSTERED_NAME} ({n})"
-            n += 1
         cleaned.append({
-            "cluster_name": name,
-            "description": "Entries Gemini didn't put in any theme.",
+            "cluster_name": unique(UNCLUSTERED_NAME),
+            "description": "Items that didn't fit any episode idea this time.",
             "entry_ids": missing,
+            "anchor_id": None,
+            "research_prompt": "",
         })
     return cleaned, missing
 
 
 def cluster_entries(entries, publication_name="Nerd Out"):
     """
-    Takes a list of backlog entries and asks Gemini to group them into
-    topic clusters.
+    Asks Gemini to build possible episodes from the backlog, each one
+    anchored on a single episode idea.
 
     Args:
-        entries: A list of dicts, each with keys: ID, URL, Reflection, Category
+        entries: A list of dicts, each with keys: ID, URL, Reflection,
+                 Category, Type (see item_types.py) and optionally Summary
                  (filtered to New/Reviewed status entries)
 
     Returns:
         A list of cluster dicts on success:
         [
             {
-                "cluster_name": "AI in Education",
-                "description": "Articles about how AI is changing learning...",
-                "entry_ids": [1, 3, 7]
+                "cluster_name": "Writing as proof of thought",
+                "description": "Two studies and a story back the idea...",
+                "anchor_id": 95,
+                "entry_ids": [95, 94, 150],
+                "research_prompt": "Find studies on ..."
             },
             ...
         ]
         Returns (result, error) tuple. On failure, result is None and error
         is a string. Returns (None, None) if the API key is not configured.
+
+    Gemini names the cluster, says what ties it together and writes a
+    research prompt for the gaps. It writes none of the newsletter.
     """
+    from item_types import TYPE_LABELS
+
     client = get_gemini_client()
     if not client:
         return None, None
@@ -287,29 +348,52 @@ def cluster_entries(entries, publication_name="Nerd Out"):
     # Build the prompt with the user's entries
     entries_text = ""
     for entry in entries:
+        entry_type = entry.get("Type") or "Article"
+        summary = str(entry.get("Summary") or "").strip()
         entries_text += (
             f"- ID: {entry['ID']}\n"
-            f"  URL: {entry['URL']}\n"
-            f"  Category: {entry['Category']}\n"
-            f"  Reflection: {entry['Reflection']}\n\n"
+            f"  Type: {entry_type} ({TYPE_LABELS.get(entry_type, entry_type)})\n"
+            f"  URL: {entry.get('URL') or '(none)'}\n"
+            f"  Category: {entry.get('Category', '')}\n"
+            f"  Reflection: {entry.get('Reflection', '')}\n"
         )
+        if summary:
+            entries_text += f"  Summary: {summary}\n"
+        entries_text += "\n"
 
-    prompt = f"""You are helping organize links for a newsletter called "{publication_name}."
+    prompt = f"""You are helping the curator of a newsletter called "{publication_name}" plan episodes.
 
-Here are the collected links and the curator's reflections on each:
+Each item in the backlog has a Type:
+- Idea: an episode idea in the curator's own words.
+- Article: a link the curator saved, supporting evidence or an interesting read.
+- Story: a personal story the curator weaves into an episode.
+- Research: an open question that needs more research.
+
+Here are the items and the curator's reflections on each:
 
 {entries_text}
 
-Your task: Group these entries into 3-6 topic clusters based on thematic
-similarity. Each cluster should have a clear, catchy name that could work
-as a newsletter section heading.
+Your task: build possible episodes. Each cluster is ONE episode built
+around ONE Idea item, its anchor.
 
 Rules:
-- Every entry must belong to exactly one cluster.
-- Aim for 3-6 clusters. If there are fewer than 6 entries, use fewer clusters.
-- The cluster name should be engaging (like a newsletter section title).
-- The description should be 1-2 sentences explaining the common thread.
-- Return the entry IDs (as integers) for each cluster.
+- Every Idea item anchors exactly one cluster, even if nothing fits with it.
+- Never put two Idea items in the same cluster.
+- Add the Articles, Stories and Research items that support, challenge or
+  illustrate that idea. Only pair items that really fit. It is fine to leave
+  an item out of every cluster rather than force it in.
+- Each non-Idea item goes in at most one cluster.
+- If several Articles share a strong theme that no Idea covers, you may add
+  a cluster for it with anchor_id 0. Name it as a possible episode.
+- cluster_name: a short working title for the episode.
+- description: one sentence on what ties the items together and what the
+  episode is still missing.
+- research_prompt: a prompt the curator can paste into a research assistant
+  to fill the gaps: evidence for or against the idea, data, examples or
+  counterexamples. Name the specific claim and fold in any Research items in
+  the cluster. Two to four sentences, written as instructions to the
+  research assistant. Do not write any newsletter text or opinions.
+- Return entry IDs as integers. Put the anchor's ID in entry_ids too.
 """
 
     # JSON schema for structured output — forces Gemini to return valid,
@@ -324,19 +408,30 @@ Rules:
                     "properties": {
                         "cluster_name": {
                             "type": "string",
-                            "description": "A catchy section heading for this cluster",
+                            "description": "A short working title for the episode",
                         },
                         "description": {
                             "type": "string",
-                            "description": "1-2 sentences on the common thread",
+                            "description": "What ties it together and what's missing",
+                        },
+                        "anchor_id": {
+                            "type": "integer",
+                            "description": "ID of the Idea item this episode is built around, or 0",
                         },
                         "entry_ids": {
                             "type": "array",
                             "items": {"type": "integer"},
-                            "description": "The IDs of entries in this cluster",
+                            "description": "The IDs of items in this cluster, anchor included",
+                        },
+                        "research_prompt": {
+                            "type": "string",
+                            "description": "A prompt for a research assistant to fill the gaps",
                         },
                     },
-                    "required": ["cluster_name", "description", "entry_ids"],
+                    "required": [
+                        "cluster_name", "description", "anchor_id",
+                        "entry_ids", "research_prompt",
+                    ],
                 },
             }
         },

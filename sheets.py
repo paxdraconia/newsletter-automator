@@ -289,7 +289,22 @@ def read_backlog(spreadsheet):
     return worksheet.get_all_records()
 
 
-def add_to_backlog(spreadsheet, url, reflection, category, needs_research=False):
+def add_to_backlog(spreadsheet, url, reflection, category, needs_research=False,
+                   entry_type=""):
+    """
+    Adds a new entry to the Inbound_Backlog, after checking for duplicates.
+
+    Returns (success, message). See add_backlog_entry() for the details.
+    """
+    success, message, _ = add_backlog_entry(
+        spreadsheet, url, reflection, category,
+        needs_research=needs_research, entry_type=entry_type,
+    )
+    return success, message
+
+
+def add_backlog_entry(spreadsheet, url, reflection, category, needs_research=False,
+                      entry_type=""):
     """
     Adds a new entry to the Inbound_Backlog, after checking for duplicates.
 
@@ -304,11 +319,15 @@ def add_to_backlog(spreadsheet, url, reflection, category, needs_research=False)
         category: Category like "Tech", "AI/ML", etc.
         needs_research: Whether this entry needs the research agent to
             investigate it (independent of whether a URL is present)
+        entry_type: Idea, Article, Story or Research (see item_types.py).
+            Saved only if the sheet has a Type column; the app never adds
+            that column by itself.
 
     Returns:
-        A tuple of (success: bool, message: str)
-        - (True, "Added entry #5") on success
-        - (False, "URL already exists in row 3") if it's a duplicate
+        A tuple of (success: bool, message: str, entry: dict or None)
+        - (True, "Added entry #5", {"ID": 5, ...}) on success, where entry
+          looks like a row from read_backlog()
+        - (False, "URL already exists in row 3", None) if it's a duplicate
     """
     worksheet = spreadsheet.worksheet(BACKLOG_TAB)
 
@@ -318,12 +337,13 @@ def add_to_backlog(spreadsheet, url, reflection, category, needs_research=False)
         # find() returns None when there's no match — nothing is raised.
         cell = worksheet.find(url, in_column=3)
         if cell:
-            return (False, f"This URL already exists (row {cell.row}). Skipping.")
+            return (False, f"This URL already exists (row {cell.row}). Skipping.", None)
 
     # Next ID = largest existing ID + 1, so a deleted row can never cause a
     # repeated ID.
     all_values = worksheet.get_all_values()
     next_id = next_numeric_id(all_values)
+    header = [str(h).strip() for h in all_values[0]] if all_values else list(BACKLOG_HEADERS)
 
     # Timestamp in the newsletter's time zone (the server runs in UTC).
     date_str = local_now().strftime("%Y-%m-%d %H:%M")
@@ -339,12 +359,25 @@ def add_to_backlog(spreadsheet, url, reflection, category, needs_research=False)
         next_id, date_str, _text(url), _text(reflection), _text(category), status,
         needs_research_str, "", "",
     ]
+    entry = dict(zip(BACKLOG_HEADERS, [
+        next_id, date_str, url, reflection, category, status,
+        needs_research_str, "", "",
+    ]))
+
+    # A Type column, if the sheet has one, can sit anywhere after the
+    # standard columns.
+    if entry_type and "Type" in header:
+        col = header.index("Type")
+        if col >= len(row):
+            row += [""] * (col + 1 - len(row))
+        row[col] = _text(entry_type)
+        entry["Type"] = entry_type
 
     # USER_ENTERED so the date and TRUE/FALSE are real date and checkbox
     # values. Free text goes through _text() so it is stored exactly as typed.
     worksheet.append_row(row, value_input_option="USER_ENTERED")
 
-    return (True, f"Added entry #{next_id}")
+    return (True, f"Added entry #{next_id}", entry)
 
 
 def update_backlog_status(spreadsheet, entry_id, new_status):
@@ -355,6 +388,52 @@ def update_backlog_status(spreadsheet, entry_id, new_status):
     the wrong row as soon as the sheet is sorted or a row is deleted.)
     """
     batch_update_backlog_statuses(spreadsheet, [entry_id], new_status)
+
+
+WONT_USE_PREFIX = "Won't use"
+
+
+def archive_entries(spreadsheet, entry_ids, reason=""):
+    """
+    Sets entries aside: Status becomes Archived, so clustering skips them.
+
+    If a reason is given ("duplicate", "didn't hold up on a reread"), it is
+    added to the end of the entry's Reflection as a new line:
+
+        Won't use (2026-12-12): duplicate
+
+    The rest of the Reflection is left exactly as it was. To bring an entry
+    back, set its Status to New on the Dashboard.
+
+    Returns the list of IDs that were found and archived.
+    """
+    worksheet = spreadsheet.worksheet(BACKLOG_TAB)
+    status_col = BACKLOG_HEADERS.index("Status") + 1
+    reflection_col = BACKLOG_HEADERS.index("Reflection") + 1
+    reason = " ".join(str(reason or "").split())
+
+    all_values = worksheet.get_all_values()
+    rows_by_id = _row_numbers_by_id(worksheet)
+    archived = []
+    cells = []
+    for entry_id in entry_ids:
+        sheet_row = rows_by_id.get(_id_key(entry_id))
+        if sheet_row is None:
+            logger.warning("Backlog entry %s not found; not archived", entry_id)
+            continue
+        archived.append(entry_id)
+        cells.append(gspread.Cell(row=sheet_row, col=status_col, value="Archived"))
+        if reason:
+            row = all_values[sheet_row - 1]
+            current = row[reflection_col - 1] if len(row) >= reflection_col else ""
+            note = f"{WONT_USE_PREFIX} ({local_now():%Y-%m-%d}): {reason}"
+            new_text = f"{current.rstrip()}\n\n{note}" if current.strip() else note
+            cells.append(gspread.Cell(row=sheet_row, col=reflection_col, value=new_text))
+
+    if cells:
+        # RAW: free text stays exactly as typed (no formulas, no dates).
+        worksheet.update_cells(cells, value_input_option="RAW")
+    return archived
 
 
 # --- Book Ledger Operations ---
