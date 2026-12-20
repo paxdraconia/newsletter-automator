@@ -93,6 +93,15 @@ streamlit run app.py
 3. Set the main file to `app.py`
 4. Go to **Settings** > **Secrets** and paste values following `.streamlit/secrets.toml.template`
 
+### Capture link for your phone
+
+Add `?page=capture` to the app's address and it opens straight on Add Content.
+The Settings page shows the full address to copy. To put it on an Android home
+screen, open it in Chrome, tap the three dots menu, tap **Add to Home screen**,
+then **Add**. The other pages have short names too: `dashboard`, `draft` and
+`settings`. The link can't speed up the app waking after Streamlit Cloud puts
+it to sleep.
+
 ## Project Structure
 
 | File | Purpose |
@@ -104,6 +113,7 @@ streamlit run app.py
 | `item_types.py` | Works out whether a backlog item is an episode idea, article, story or research question |
 | `draft_format.py` | Builds the draft from your reflections in the issue format (no AI) |
 | `kinney-voice/SKILL.md` | The kinney-voice style guide (the Claude skill's source; the app no longer reads it) |
+| `page_links.py` | Links that open a chosen page, like the `?page=capture` link |
 | `constants.py` | Shared constants — session keys, section names, defaults |
 | `tests/` | Pytest suite for the data layer (see Running Tests) |
 | `requirements.txt` | Python dependencies |
