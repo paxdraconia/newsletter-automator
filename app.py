@@ -60,6 +60,7 @@ from item_types import (
     ITEM_TYPES, TYPE_ARTICLE, TYPE_LABELS, TYPE_RESEARCH,
     describe_counts, infer_type, type_counts, with_types,
 )
+from page_links import PAGE_PARAM, capture_url, page_from_slug, slug_for_page
 from draft_format import (
     build_draft, entry_label, entry_link, fallback_title, format_affiliate,
     join_sections, md_escape, summary_hook,
@@ -211,14 +212,25 @@ selected_pub = st.sidebar.selectbox(
 
 # Page navigation. Bound via key="page_nav" so other flows can navigate
 # programmatically: a button sets _navigate_to and reruns.
+# A link can name the page to open on, as in ?page=capture (see
+# page_links.py). It's read only when a visit starts, so the sidebar
+# works as usual after that.
 if "page_nav" not in st.session_state:
-    st.session_state["page_nav"] = ALL_PAGES[0]
+    st.session_state["page_nav"] = (
+        page_from_slug(st.query_params.get_all(PAGE_PARAM)) or ALL_PAGES[0]
+    )
 
 page = st.sidebar.radio(
     "Navigate",
     options=ALL_PAGES,
     key="page_nav",
 )
+
+# The address bar follows the page you're on, so a refresh keeps you there
+# and the address can be bookmarked from any page.
+_page_slug = slug_for_page(page)
+if _page_slug and st.query_params.get(PAGE_PARAM) != _page_slug:
+    st.query_params[PAGE_PARAM] = _page_slug
 
 # Manage Publications (expandable section in sidebar)
 with st.sidebar.expander("Manage Publications"):
@@ -1910,9 +1922,30 @@ def _render_credentials_status():
             )
 
 
+def _render_capture_link():
+    """The address that opens straight on Add Content, to save to a phone."""
+    st.subheader("Capture Link")
+    st.caption(
+        "Save this address to your phone's home screen and one tap opens "
+        "Add Content, with the link box, the Reflection box and the record "
+        "button ready."
+    )
+    link = capture_url(getattr(st.context, "url", None))
+    if link:
+        st.code(link, language=None)
+    else:
+        st.code(f"<this app's address>/?{PAGE_PARAM}=capture", language=None)
+    st.markdown(
+        "On Android: open the link in Chrome, tap the three dots menu, then "
+        "**Add to Home screen**, and tap **Add**."
+    )
+
+
 def render_settings():
     """Settings page for configuring newsletter defaults and book ledger."""
     st.header("Settings")
+    _render_capture_link()
+    st.divider()
     _render_boilerplate_settings()
     st.divider()
     st.subheader("Link an Episode to Its Substack Post")
